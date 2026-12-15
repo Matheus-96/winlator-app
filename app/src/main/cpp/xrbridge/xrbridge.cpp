@@ -1,7 +1,9 @@
-// xrbridge: sessao OpenXR imersiva dentro da XServerDisplayActivity (CoC Standalone, fase Q2).
+// xrbridge: sessao OpenXR imersiva dentro da XServerDisplayActivity (CoC Standalone, fases Q2/Q3).
 // - Laco OpenXR numa thread propria, com contexto EGL/GLES3 proprio.
-// - Cada olho recebe metade da imagem da janela do Wine (AHardwareBuffer que o Vortek preenche).
-// - Servidor TCP em 127.0.0.1:Q2_PORT entrega a pose da cabeca a DLL x86 no Wine.
+// - A imagem vem da janela do Wine (AHardwareBuffer que o Vortek preenche).
+// - Q3: o mod grava na ultima linha da janela o seq do quadro e manda por TCP a pose com que cada olho foi desenhado;
+//   a camada de projecao usa essa pose e o FOV simetrico do mod (o compositor reprojeta). Sem dados do mod: modo da Q2.
+// - Servidor TCP em 127.0.0.1:Q3_PORT: estado (cabeca, olhos, controles), quadros e vibracao.
 #include <jni.h>
 #include <android/log.h>
 #include <android/hardware_buffer.h>
@@ -27,12 +29,13 @@
 #include <time.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <thread>
 #include <vector>
 
-#include "q2proto.h"
+#include "q3proto.h"
 
 #define TAG "CocXR"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -45,8 +48,16 @@ jobject g_activity = nullptr;
 std::atomic<bool> g_quit{false};
 std::thread g_xrThread, g_poseThread;
 
-std::mutex g_poseMutex;
-Q2Pose g_pose{};
+std::mutex g_stateMutex;
+Q3State g_state{};
+
+// Quadros anunciados pelo mod, indexados por seq
+const int kRing = 64;
+std::mutex g_frameMutex;
+Q3Frame g_frames[kRing];
+
+std::mutex g_hapticMutex;
+Q3Haptic g_haptic[2] = {};   // pedido pendente por mao (amplitude 0 = nenhum)
 
 std::mutex g_bufMutex;
 AHardwareBuffer* g_pendingBuf = nullptr;  // adquirido; a thread do XR assume a posse
@@ -72,6 +83,12 @@ void CopyPose(float* dst, const XrPosef& p) {
     dst[0] = p.position.x; dst[1] = p.position.y; dst[2] = p.position.z;
     dst[3] = p.orientation.x; dst[4] = p.orientation.y; dst[5] = p.orientation.z; dst[6] = p.orientation.w;
 }
+XrPosef ToPose(const float* s) {
+    XrPosef p;
+    p.position = {s[0], s[1], s[2]};
+    p.orientation = {s[3], s[4], s[5], s[6]};
+    return p;
+}
 
 // ---------------------------------------------------------------- GL
 const char* kVS =
@@ -84,13 +101,31 @@ const char* kVS =
     "  vUv = vec2(uOffScale.x + t.x * uOffScale.y, 1.0 - t.y);\n"  // linha 0 do AHB = topo
     "  gl_Position = vec4(p, 0.0, 1.0);\n"
     "}\n";
+// A imagem do jogo ja vem em gama. Com swapchain sRGB o GLES codifica na escrita: linearizar antes (uLinear = 1).
+// As ultimas linhas (faixa do quadro) saem pretas.
 const char* kFS =
     "#version 300 es\n"
-    "precision mediump float;\n"
+    "precision highp float;\n"
     "in vec2 vUv;\n"
     "uniform sampler2D uTex;\n"
+    "uniform float uMaskV;\n"
+    "uniform int uLinear;\n"
     "out vec4 oColor;\n"
-    "void main(){ oColor = vec4(texture(uTex, vUv).rgb, 1.0); }\n";
+    "void main(){\n"
+    "  vec3 c = texture(uTex, vUv).rgb;\n"
+    "  if (vUv.y > uMaskV) c = vec3(0.0);\n"
+    "  if (uLinear == 1) c = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));\n"
+    "  oColor = vec4(c, 1.0);\n"
+    "}\n";
+// Le as celulas da faixa: um pixel de saida por celula
+const char* kStripFS =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "uniform highp sampler2D uTex;\n"
+    "uniform int uRow;\n"
+    "uniform int uCell;\n"
+    "out vec4 oColor;\n"
+    "void main(){ oColor = texelFetch(uTex, ivec2(int(gl_FragCoord.x) * uCell + uCell / 2, uRow), 0); }\n";
 
 GLuint CompileShader(GLenum type, const char* src) {
     GLuint s = glCreateShader(type);
@@ -105,13 +140,37 @@ GLuint CompileShader(GLenum type, const char* src) {
     }
     return s;
 }
+GLuint Link(const char* vs, const char* fs) {
+    GLuint p = glCreateProgram();
+    glAttachShader(p, CompileShader(GL_VERTEX_SHADER, vs));
+    glAttachShader(p, CompileShader(GL_FRAGMENT_SHADER, fs));
+    glLinkProgram(p);
+    GLint ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[512];
+        glGetProgramInfoLog(p, sizeof(log), nullptr, log);
+        LOGE("link: %s", log);
+    }
+    return p;
+}
 
-struct Eye {
+struct Sc {
     XrSwapchain swapchain = XR_NULL_HANDLE;
     int32_t w = 0, h = 0;
     std::vector<XrSwapchainImageOpenGLESKHR> images;
     std::vector<GLuint> fbos;
 };
+
+// Botoes na mesma ordem de vr::Btn do mod
+const char* kBtnName[Q3_BTN_COUNT] = {"btn_a", "btn_b", "btn_x", "btn_y", "btn_menu", "btn_lstick", "btn_rstick",
+                                      "btn_ltrig", "btn_rtrig", "btn_lgrip", "btn_rgrip"};
+const char* kBtnPath[Q3_BTN_COUNT] = {
+    "/user/hand/right/input/a/click", "/user/hand/right/input/b/click", "/user/hand/left/input/x/click",
+    "/user/hand/left/input/y/click", "/user/hand/left/input/menu/click", "/user/hand/left/input/thumbstick/click",
+    "/user/hand/right/input/thumbstick/click", "/user/hand/left/input/trigger/value",
+    "/user/hand/right/input/trigger/value", "/user/hand/left/input/squeeze/value",
+    "/user/hand/right/input/squeeze/value"};
 
 struct Xr {
     XrInstance instance = XR_NULL_HANDLE;
@@ -120,19 +179,39 @@ struct Xr {
     XrSpace local = XR_NULL_HANDLE, view = XR_NULL_HANDLE;
     XrSessionState state = XR_SESSION_STATE_UNKNOWN;
     bool running = false;
-    Eye eyes[2];
+    Sc eyes[2], panel;
+    int64_t format = 0;
+    bool linear = false;
+
+    // controles
+    bool actionsOk = false;
+    XrActionSet aset = XR_NULL_HANDLE;
+    XrAction move = XR_NULL_HANDLE, turn = XR_NULL_HANDLE, btn[Q3_BTN_COUNT] = {}, val[2][2] = {}, haptic[2] = {};
+    uint32_t presses[Q3_BTN_COUNT] = {};
 
     EGLDisplay dpy = EGL_NO_DISPLAY;
     EGLConfig cfg = nullptr;
     EGLContext ctx = EGL_NO_CONTEXT;
     EGLSurface surf = EGL_NO_SURFACE;
-    GLuint prog = 0, vao = 0;
-    GLint uOffScale = -1;
+    GLuint prog = 0, vao = 0, stripProg = 0, stripTex = 0, stripFbo = 0;
+    GLint uOffScale = -1, uMaskV = -1, uLinear = -1, uRow = -1, uCell = -1;
 
     AHardwareBuffer* buf = nullptr;
     EGLImageKHR image = EGL_NO_IMAGE_KHR;
     GLuint tex = 0;
+    int texW = 0, texH = 0, winW = 0, winH = 0;   // AHB e janela (devem coincidir)
+
+    // quadro em exibicao
+    Q3Frame frame{};
+    bool haveFrame = false;
+    uint32_t decodeFails = 0, missing = 0, decoded = 0;
 };
+
+XrPath P(Xr& x, const char* s) {
+    XrPath p = XR_NULL_PATH;
+    xrStringToPath(x.instance, s, &p);
+    return p;
+}
 
 bool InitEgl(Xr& x) {
     x.dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
@@ -148,12 +227,24 @@ bool InitEgl(Xr& x) {
     x.surf = eglCreatePbufferSurface(x.dpy, x.cfg, pbAttr);
     if (!eglMakeCurrent(x.dpy, x.surf, x.surf, x.ctx)) { LOGE("eglMakeCurrent"); return false; }
 
-    x.prog = glCreateProgram();
-    glAttachShader(x.prog, CompileShader(GL_VERTEX_SHADER, kVS));
-    glAttachShader(x.prog, CompileShader(GL_FRAGMENT_SHADER, kFS));
-    glLinkProgram(x.prog);
+    x.prog = Link(kVS, kFS);
     x.uOffScale = glGetUniformLocation(x.prog, "uOffScale");
+    x.uMaskV = glGetUniformLocation(x.prog, "uMaskV");
+    x.uLinear = glGetUniformLocation(x.prog, "uLinear");
+    x.stripProg = Link(kVS, kStripFS);
+    x.uRow = glGetUniformLocation(x.stripProg, "uRow");
+    x.uCell = glGetUniformLocation(x.stripProg, "uCell");
     glGenVertexArrays(1, &x.vao);
+
+    glGenTextures(1, &x.stripTex);
+    glBindTexture(GL_TEXTURE_2D, x.stripTex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, Q3_STRIP_BITS, 1);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glGenFramebuffers(1, &x.stripFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, x.stripFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, x.stripTex, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) LOGE("FBO da faixa incompleto");
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
     LOGI("EGL ok: %s", (const char*)glGetString(GL_RENDERER));
     return true;
 }
@@ -162,6 +253,7 @@ void DropImage(Xr& x) {
     if (x.tex) { glDeleteTextures(1, &x.tex); x.tex = 0; }
     if (x.image != EGL_NO_IMAGE_KHR) { eglDestroyImageKHR(x.dpy, x.image); x.image = EGL_NO_IMAGE_KHR; }
     if (x.buf) { AHardwareBuffer_release(x.buf); x.buf = nullptr; }
+    x.texW = x.texH = 0;
 }
 
 void TakePendingBuffer(Xr& x) {
@@ -178,6 +270,8 @@ void TakePendingBuffer(Xr& x) {
     DropImage(x);
     if (!nb) { LOGI("janela: nenhuma"); return; }
     x.buf = nb;
+    AHardwareBuffer_Desc d{};
+    AHardwareBuffer_describe(nb, &d);
     const EGLint attr[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
     EGLClientBuffer cb = eglGetNativeClientBufferANDROID(nb);
     x.image = cb ? eglCreateImageKHR(x.dpy, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, cb, attr) : EGL_NO_IMAGE_KHR;
@@ -190,10 +284,84 @@ void TakePendingBuffer(Xr& x) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glBindTexture(GL_TEXTURE_2D, 0);
-    LOGI("janela: AHB %dx%d importado", w, h);
+    x.texW = (int)d.width; x.texH = (int)d.height; x.winW = w; x.winH = h;
+    LOGI("janela: AHB %dx%d (janela %dx%d, formato %u) importado", x.texW, x.texH, w, h, d.format);
 }
 
 // ---------------------------------------------------------------- XR
+bool MakeSwapchain(Xr& x, Sc& sc, int32_t w, int32_t h, const char* name) {
+    sc.w = w; sc.h = h;
+    XrSwapchainCreateInfo c{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    c.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+    c.format = x.format;
+    c.sampleCount = 1;
+    c.width = w;
+    c.height = h;
+    c.faceCount = 1;
+    c.arraySize = 1;
+    c.mipCount = 1;
+    XR_CHECK(xrCreateSwapchain(x.session, &c, &sc.swapchain));
+    uint32_t ni = 0;
+    XR_CHECK(xrEnumerateSwapchainImages(sc.swapchain, 0, &ni, nullptr));
+    sc.images.assign(ni, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
+    XR_CHECK(xrEnumerateSwapchainImages(sc.swapchain, ni, &ni, (XrSwapchainImageBaseHeader*)sc.images.data()));
+    sc.fbos.resize(ni);
+    glGenFramebuffers((GLsizei)ni, sc.fbos.data());
+    for (uint32_t i = 0; i < ni; i++) {
+        glBindFramebuffer(GL_FRAMEBUFFER, sc.fbos[i]);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sc.images[i].image, 0);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    LOGI("swapchain %s: %dx%d, %u imagens", name, w, h, ni);
+    return true;
+}
+
+bool InitActions(Xr& x) {
+    XrActionSetCreateInfo si{XR_TYPE_ACTION_SET_CREATE_INFO};
+    strcpy(si.actionSetName, "gameplay");
+    strcpy(si.localizedActionSetName, "Gameplay");
+    XR_CHECK(xrCreateActionSet(x.instance, &si, &x.aset));
+    auto make = [&](const char* name, XrActionType t, XrAction* out) {
+        XrActionCreateInfo ci{XR_TYPE_ACTION_CREATE_INFO};
+        strcpy(ci.actionName, name);
+        strcpy(ci.localizedActionName, name);
+        ci.actionType = t;
+        return XR_SUCCEEDED(xrCreateAction(x.aset, &ci, out));
+    };
+    std::vector<XrActionSuggestedBinding> b;
+    if (!make("move", XR_ACTION_TYPE_VECTOR2F_INPUT, &x.move) || !make("turn", XR_ACTION_TYPE_VECTOR2F_INPUT, &x.turn)) return false;
+    b.push_back({x.move, P(x, "/user/hand/left/input/thumbstick")});
+    b.push_back({x.turn, P(x, "/user/hand/right/input/thumbstick")});
+    for (int i = 0; i < Q3_BTN_COUNT; i++) {
+        if (!make(kBtnName[i], XR_ACTION_TYPE_BOOLEAN_INPUT, &x.btn[i])) return false;
+        b.push_back({x.btn[i], P(x, kBtnPath[i])});
+    }
+    const char* vn[2][2] = {{"trigger_left", "squeeze_left"}, {"trigger_right", "squeeze_right"}};
+    const char* vp[2][2] = {{"/user/hand/left/input/trigger/value", "/user/hand/left/input/squeeze/value"},
+                            {"/user/hand/right/input/trigger/value", "/user/hand/right/input/squeeze/value"}};
+    const char* hn[2] = {"haptic_left", "haptic_right"};
+    const char* hp[2] = {"/user/hand/left/output/haptic", "/user/hand/right/output/haptic"};
+    for (int h = 0; h < 2; h++) {
+        for (int k = 0; k < 2; k++) {
+            if (!make(vn[h][k], XR_ACTION_TYPE_FLOAT_INPUT, &x.val[h][k])) return false;
+            b.push_back({x.val[h][k], P(x, vp[h][k])});
+        }
+        if (!make(hn[h], XR_ACTION_TYPE_VIBRATION_OUTPUT, &x.haptic[h])) return false;
+        b.push_back({x.haptic[h], P(x, hp[h])});
+    }
+    XrInteractionProfileSuggestedBinding sb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+    sb.interactionProfile = P(x, "/interaction_profiles/oculus/touch_controller");
+    sb.countSuggestedBindings = (uint32_t)b.size();
+    sb.suggestedBindings = b.data();
+    XR_CHECK(xrSuggestInteractionProfileBindings(x.instance, &sb));
+    XrSessionActionSetsAttachInfo ai{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+    ai.countActionSets = 1;
+    ai.actionSets = &x.aset;
+    XR_CHECK(xrAttachSessionActionSets(x.session, &ai));
+    LOGI("acoes dos controles criadas");
+    return true;
+}
+
 bool InitXr(Xr& x, JNIEnv* env) {
     PFN_xrInitializeLoaderKHR initLoader = nullptr;
     xrGetInstanceProcAddr(XR_NULL_HANDLE, "xrInitializeLoaderKHR", (PFN_xrVoidFunction*)&initLoader);
@@ -256,41 +424,22 @@ bool InitXr(Xr& x, JNIEnv* env) {
     XR_CHECK(xrEnumerateViewConfigurationViews(x.instance, x.system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, nv, &nv, vcv.data()));
     if (nv != 2) { LOGE("views = %u", nv); return false; }
 
+    // A imagem do jogo vem em gama: swapchain sRGB + linearizar no shader (o compositor trata RGBA8 como linear)
     uint32_t nf = 0;
     XR_CHECK(xrEnumerateSwapchainFormats(x.session, 0, &nf, nullptr));
     std::vector<int64_t> fmts(nf);
     XR_CHECK(xrEnumerateSwapchainFormats(x.session, nf, &nf, fmts.data()));
-    int64_t fmt = fmts.empty() ? GL_RGBA8 : fmts[0];
-    for (int64_t f : fmts) if (f == GL_RGBA8) fmt = GL_RGBA8;  // a imagem do jogo ja vem em gama: sem sRGB
-    LOGI("formato do swapchain: 0x%llx", (long long)fmt);
+    x.format = fmts.empty() ? GL_RGBA8 : fmts[0];
+    for (int64_t f : fmts) if (f == GL_RGBA8) x.format = GL_RGBA8;
+    for (int64_t f : fmts) if (f == GL_SRGB8_ALPHA8) x.format = GL_SRGB8_ALPHA8;
+    x.linear = x.format == GL_SRGB8_ALPHA8;
+    LOGI("formato do swapchain: 0x%llx (%s)", (long long)x.format, x.linear ? "sRGB, lineariza" : "sem sRGB");
 
-    for (int e = 0; e < 2; e++) {
-        Eye& eye = x.eyes[e];
-        eye.w = (int32_t)vcv[e].recommendedImageRectWidth;
-        eye.h = (int32_t)vcv[e].recommendedImageRectHeight;
-        XrSwapchainCreateInfo sc{XR_TYPE_SWAPCHAIN_CREATE_INFO};
-        sc.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
-        sc.format = fmt;
-        sc.sampleCount = 1;
-        sc.width = eye.w;
-        sc.height = eye.h;
-        sc.faceCount = 1;
-        sc.arraySize = 1;
-        sc.mipCount = 1;
-        XR_CHECK(xrCreateSwapchain(x.session, &sc, &eye.swapchain));
-        uint32_t ni = 0;
-        XR_CHECK(xrEnumerateSwapchainImages(eye.swapchain, 0, &ni, nullptr));
-        eye.images.assign(ni, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
-        XR_CHECK(xrEnumerateSwapchainImages(eye.swapchain, ni, &ni, (XrSwapchainImageBaseHeader*)eye.images.data()));
-        eye.fbos.resize(ni);
-        glGenFramebuffers((GLsizei)ni, eye.fbos.data());
-        for (uint32_t i = 0; i < ni; i++) {
-            glBindFramebuffer(GL_FRAMEBUFFER, eye.fbos[i]);
-            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, eye.images[i].image, 0);
-        }
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        LOGI("olho %d: %dx%d, %u imagens", e, eye.w, eye.h, ni);
-    }
+    for (int e = 0; e < 2; e++)
+        if (!MakeSwapchain(x, x.eyes[e], (int32_t)vcv[e].recommendedImageRectWidth, (int32_t)vcv[e].recommendedImageRectHeight, e ? "olho direito" : "olho esquerdo"))
+            return false;
+    x.actionsOk = InitActions(x);
+    if (!x.actionsOk) LOGE("sem acoes: controles desligados");
     return true;
 }
 
@@ -319,29 +468,158 @@ void HandleEvents(Xr& x) {
     }
 }
 
-void RenderEye(Xr& x, int e, GLuint fbo) {
-    const Eye& eye = x.eyes[e];
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    glViewport(0, 0, eye.w, eye.h);
+// Le os controles e aplica as vibracoes pendentes. Preenche a parte de controles de st.
+void SyncControls(Xr& x, Q3State& st) {
+    if (!x.actionsOk) return;
+    XrActiveActionSet as{x.aset, XR_NULL_PATH};
+    XrActionsSyncInfo si{XR_TYPE_ACTIONS_SYNC_INFO};
+    si.countActiveActionSets = 1;
+    si.activeActionSets = &as;
+    const bool focused = xrSyncActions(x.session, &si) == XR_SUCCESS;
+    if (focused) {
+        st.flags |= 4u;
+        XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+        XrActionStateVector2f v{XR_TYPE_ACTION_STATE_VECTOR2F};
+        gi.action = x.move;
+        if (XR_SUCCEEDED(xrGetActionStateVector2f(x.session, &gi, &v)) && v.isActive) { st.stick[0] = v.currentState.x; st.stick[1] = v.currentState.y; }
+        v = {XR_TYPE_ACTION_STATE_VECTOR2F};
+        gi.action = x.turn;
+        if (XR_SUCCEEDED(xrGetActionStateVector2f(x.session, &gi, &v)) && v.isActive) { st.stick[2] = v.currentState.x; st.stick[3] = v.currentState.y; }
+        for (int i = 0; i < Q3_BTN_COUNT; i++) {
+            XrActionStateBoolean s{XR_TYPE_ACTION_STATE_BOOLEAN};
+            gi.action = x.btn[i];
+            if (XR_SUCCEEDED(xrGetActionStateBoolean(x.session, &gi, &s)) && s.isActive) {
+                if (s.currentState) st.buttons |= 1u << i;
+                if (s.changedSinceLastSync && s.currentState) x.presses[i]++;
+            }
+        }
+        for (int h = 0; h < 2; h++)
+            for (int k = 0; k < 2; k++) {
+                XrActionStateFloat f{XR_TYPE_ACTION_STATE_FLOAT};
+                gi.action = x.val[h][k];
+                const float val = XR_SUCCEEDED(xrGetActionStateFloat(x.session, &gi, &f)) && f.isActive ? f.currentState : 0.0f;
+                (k ? st.squeeze : st.trigger)[h] = val;
+            }
+        Q3Haptic hz[2];
+        {
+            std::lock_guard<std::mutex> lk(g_hapticMutex);
+            memcpy(hz, g_haptic, sizeof hz);
+            memset(g_haptic, 0, sizeof g_haptic);
+        }
+        for (int h = 0; h < 2; h++) {
+            if (!(hz[h].amplitude > 0)) continue;
+            XrHapticActionInfo hi{XR_TYPE_HAPTIC_ACTION_INFO};
+            hi.action = x.haptic[h];
+            XrHapticVibration hv{XR_TYPE_HAPTIC_VIBRATION};
+            hv.amplitude = hz[h].amplitude;
+            hv.duration = (XrDuration)(hz[h].seconds * 1e9);
+            hv.frequency = XR_FREQUENCY_UNSPECIFIED;
+            xrApplyHapticFeedback(x.session, &hi, (const XrHapticBaseHeader*)&hv);
+        }
+    }
+    memcpy(st.presses, x.presses, sizeof st.presses);
+}
+
+// Le a faixa da ultima linha. true = seq valido. row = linha lida (diagnostico de inversao).
+bool ReadStrip(Xr& x, int row, uint32_t* seq) {
+    if (!x.tex || x.texW < Q3_STRIP_BITS * Q3_STRIP_CELL || x.texH < 2) return false;
+    glBindFramebuffer(GL_FRAMEBUFFER, x.stripFbo);
+    glViewport(0, 0, Q3_STRIP_BITS, 1);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_BLEND);
-    if (x.tex) {
-        glUseProgram(x.prog);
-        glUniform2f(x.uOffScale, e == 0 ? 0.0f : 0.5f, 0.5f);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, x.tex);
-        glBindVertexArray(x.vao);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-        glBindVertexArray(0);
-        glBindTexture(GL_TEXTURE_2D, 0);
-    } else {
-        // Sem janela: verde escuro na esquerda, roxo escuro na direita.
-        if (e == 0) glClearColor(0.05f, 0.25f, 0.05f, 1.0f);
-        else glClearColor(0.25f, 0.05f, 0.25f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
-    }
+    glUseProgram(x.stripProg);
+    glUniform1i(x.uRow, row);
+    glUniform1i(x.uCell, Q3_STRIP_CELL);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, x.tex);
+    glBindVertexArray(x.vao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    unsigned char px[Q3_STRIP_BITS * 4];
+    glReadPixels(0, 0, Q3_STRIP_BITS, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glBindVertexArray(0);
+    glBindTexture(GL_TEXTURE_2D, 0);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    uint64_t v = 0;
+    for (int i = 0; i < Q3_STRIP_BITS; i++) {
+        const int lum = (px[i * 4] + px[i * 4 + 1] + px[i * 4 + 2]) / 3;
+        v = (v << 1) | (lum > 127 ? 1u : 0u);
+    }
+    const uint32_t mark = (uint32_t)(v >> 40) & 0xFF, s = (uint32_t)(v >> 8), chk = (uint32_t)v & 0xFF;
+    if (mark != Q3_STRIP_MARK) return false;
+    if ((((s >> 24) ^ (s >> 16) ^ (s >> 8) ^ s ^ 0x5Au) & 0xFF) != chk) return false;
+    *seq = s;
+    return true;
+}
+
+// Descobre o quadro em exibicao (faixa + dados que o mod mandou). false = sem dados do mod (modo da Q2).
+void UpdateFrame(Xr& x) {
+    uint32_t seq = 0;
+    const int lastRow = (x.winH > 0 && x.winH <= x.texH ? x.winH : x.texH) - 1;
+    if (!ReadStrip(x, lastRow - Q3_STRIP_ROWS / 2, &seq)) {
+        if (x.decodeFails++ % 360 == 0) {
+            uint32_t s2 = 0;
+            const bool top = ReadStrip(x, Q3_STRIP_ROWS / 2, &s2);
+            LOGI("faixa: nao lida na ultima linha (%u falhas)%s", x.decodeFails, top ? "; LIDA NA PRIMEIRA: imagem invertida" : "");
+        }
+        return;
+    }
+    Q3Frame f;
+    {
+        std::lock_guard<std::mutex> lk(g_frameMutex);
+        f = g_frames[seq % kRing];
+    }
+    if (f.magic != Q3_FRAME_MAGIC || f.seq != seq) {
+        if (x.missing++ % 360 == 0) LOGI("faixa: seq %u sem dados do mod (%u vezes)", seq, x.missing);
+        return;
+    }
+    if (!x.haveFrame || f.mode != x.frame.mode) LOGI("quadro %u: modo %s, tan %.3f %.3f", seq, f.mode == Q3_MODE_STEREO ? "ESTEREO" : f.mode == Q3_MODE_PANEL ? "painel" : "nenhum", f.tanH, f.tanV);
+    x.frame = f;
+    x.haveFrame = true;
+    x.decoded++;
+}
+
+// Desenha a imagem (u de off a off+scale) num swapchain.
+void Blit(Xr& x, Sc& sc, float off, float scale) {
+    uint32_t idx = 0;
+    XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    xrAcquireSwapchainImage(sc.swapchain, &ai, &idx);
+    XrSwapchainImageWaitInfo wsi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wsi.timeout = XR_INFINITE_DURATION;
+    xrWaitSwapchainImage(sc.swapchain, &wsi);
+    glBindFramebuffer(GL_FRAMEBUFFER, sc.fbos[idx]);
+    glViewport(0, 0, sc.w, sc.h);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glUseProgram(x.prog);
+    glUniform2f(x.uOffScale, off, scale);
+    glUniform1f(x.uMaskV, x.texH > 0 ? 1.0f - (float)Q3_STRIP_ROWS / (float)x.texH : 2.0f);
+    glUniform1i(x.uLinear, x.linear ? 1 : 0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, x.tex);
+    glBindVertexArray(x.vao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindVertexArray(0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    xrReleaseSwapchainImage(sc.swapchain, &ri);
+}
+
+void Clear(Sc& sc, float r, float g, float b) {
+    uint32_t idx = 0;
+    XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    xrAcquireSwapchainImage(sc.swapchain, &ai, &idx);
+    XrSwapchainImageWaitInfo wsi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wsi.timeout = XR_INFINITE_DURATION;
+    xrWaitSwapchainImage(sc.swapchain, &wsi);
+    glBindFramebuffer(GL_FRAMEBUFFER, sc.fbos[idx]);
+    glClearColor(r, g, b, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    xrReleaseSwapchainImage(sc.swapchain, &ri);
 }
 
 void Frame(Xr& x, uint32_t frameIndex) {
@@ -364,53 +642,72 @@ void Frame(Xr& x, uint32_t frameIndex) {
 
     XrSpaceLocation hl{XR_TYPE_SPACE_LOCATION};
     xrLocateSpace(x.view, x.local, fs.predictedDisplayTime, &hl);
-    bool headValid = (hl.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0;
+    const bool headValid = (hl.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0 && nv == 2;
+
+    Q3State st{};
+    st.magic = Q3_STATE_MAGIC;
+    st.frame = frameIndex;
+    st.displayTime = fs.predictedDisplayTime;
+    CopyPose(st.head, hl.pose);
+    for (int e = 0; e < 2; e++) {
+        CopyPose(st.eye[e], views[e].pose);
+        st.fov[e][0] = views[e].fov.angleLeft;
+        st.fov[e][1] = views[e].fov.angleRight;
+        st.fov[e][2] = views[e].fov.angleUp;
+        st.fov[e][3] = views[e].fov.angleDown;
+    }
+    st.sessionState = (uint32_t)x.state;
+    st.flags = (headValid ? 1u : 0u) | (x.tex ? 2u : 0u);
+    SyncControls(x, st);
     {
-        std::lock_guard<std::mutex> lk(g_poseMutex);
-        g_pose.magic = Q2_MAGIC;
-        g_pose.frame = frameIndex;
-        g_pose.displayTime = fs.predictedDisplayTime;
-        CopyPose(g_pose.head, hl.pose);
-        for (int e = 0; e < 2; e++) {
-            CopyPose(g_pose.eye[e], views[e].pose);
-            g_pose.fov[e][0] = views[e].fov.angleLeft;
-            g_pose.fov[e][1] = views[e].fov.angleRight;
-            g_pose.fov[e][2] = views[e].fov.angleUp;
-            g_pose.fov[e][3] = views[e].fov.angleDown;
-        }
-        g_pose.sessionState = (uint32_t)x.state;
-        g_pose.flags = (headValid ? 1u : 0u) | (x.tex ? 2u : 0u);
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        g_state = st;
     }
 
     XrCompositionLayerProjectionView pv[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
                                                {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
-    XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-    const XrCompositionLayerBaseHeader* layers[1] = {(XrCompositionLayerBaseHeader*)&layer};
+    XrCompositionLayerProjection proj{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
+    const XrCompositionLayerBaseHeader* layers[1] = {nullptr};
     uint32_t layerCount = 0;
 
     if (fs.shouldRender && nv == 2 && (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT)) {
-        for (int e = 0; e < 2; e++) {
-            Eye& eye = x.eyes[e];
-            uint32_t idx = 0;
-            XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-            xrAcquireSwapchainImage(eye.swapchain, &ai, &idx);
-            XrSwapchainImageWaitInfo wsi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-            wsi.timeout = XR_INFINITE_DURATION;
-            xrWaitSwapchainImage(eye.swapchain, &wsi);
-            RenderEye(x, e, eye.fbos[idx]);
-            XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-            xrReleaseSwapchainImage(eye.swapchain, &ri);
-
-            pv[e].pose = views[e].pose;
-            pv[e].fov = views[e].fov;
-            pv[e].subImage.swapchain = eye.swapchain;
-            pv[e].subImage.imageRect.offset = {0, 0};
-            pv[e].subImage.imageRect.extent = {eye.w, eye.h};
+        if (x.tex) UpdateFrame(x);
+        const bool mod = x.tex && x.haveFrame;
+        if (mod && x.frame.mode == Q3_MODE_PANEL) {
+            if (!x.panel.swapchain) MakeSwapchain(x, x.panel, x.texW > 0 ? x.texW : 1024, x.texH > 0 ? x.texH : 768, "painel");
+            if (x.panel.swapchain) {
+                Blit(x, x.panel, 0.0f, 1.0f);
+                quad.space = x.local;
+                quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                quad.subImage.swapchain = x.panel.swapchain;
+                quad.subImage.imageRect = {{0, 0}, {x.panel.w, x.panel.h}};
+                quad.pose = ToPose(x.frame.quad);
+                quad.size = {x.frame.quadSize[0], x.frame.quadSize[1]};
+                layers[0] = (XrCompositionLayerBaseHeader*)&quad;
+                layerCount = 1;
+            }
+        } else {
+            // estereo do mod: pose de cada olho com que o quadro foi desenhado + FOV simetrico; sem mod: modo da Q2
+            const bool st3 = mod && x.frame.mode == Q3_MODE_STEREO;
+            const float aH = st3 ? std::atan(x.frame.tanH) : 0.0f, aV = st3 ? std::atan(x.frame.tanV) : 0.0f;
+            for (int e = 0; e < 2; e++) {
+                Sc& sc = x.eyes[e];
+                if (x.tex) Blit(x, sc, e == 0 ? 0.0f : 0.5f, 0.5f);
+                else if (e == 0) Clear(sc, 0.05f, 0.25f, 0.05f);  // sem janela: verde escuro / roxo escuro
+                else Clear(sc, 0.25f, 0.05f, 0.25f);
+                pv[e].pose = st3 ? ToPose(x.frame.eye[e]) : views[e].pose;
+                pv[e].fov = st3 ? XrFovf{-aH, aH, aV, -aV} : views[e].fov;
+                pv[e].subImage.swapchain = sc.swapchain;
+                pv[e].subImage.imageRect.offset = {0, 0};
+                pv[e].subImage.imageRect.extent = {sc.w, sc.h};
+            }
+            proj.space = x.local;
+            proj.viewCount = 2;
+            proj.views = pv;
+            layers[0] = (XrCompositionLayerBaseHeader*)&proj;
+            layerCount = 1;
         }
-        layer.space = x.local;
-        layer.viewCount = 2;
-        layer.views = pv;
-        layerCount = 1;
     }
 
     XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO};
@@ -421,12 +718,17 @@ void Frame(Xr& x, uint32_t frameIndex) {
     xrEndFrame(x.session, &ei);
 }
 
+void DestroySc(Sc& sc) {
+    if (!sc.fbos.empty()) glDeleteFramebuffers((GLsizei)sc.fbos.size(), sc.fbos.data());
+    if (sc.swapchain) xrDestroySwapchain(sc.swapchain);
+    sc = Sc{};
+}
+
 void Shutdown(Xr& x) {
     if (x.dpy != EGL_NO_DISPLAY && x.ctx != EGL_NO_CONTEXT) DropImage(x);
-    for (Eye& eye : x.eyes) {
-        if (!eye.fbos.empty()) glDeleteFramebuffers((GLsizei)eye.fbos.size(), eye.fbos.data());
-        if (eye.swapchain) xrDestroySwapchain(eye.swapchain);
-    }
+    for (Sc& sc : x.eyes) DestroySc(sc);
+    DestroySc(x.panel);
+    if (x.aset) xrDestroyActionSet(x.aset);
     if (x.view) xrDestroySpace(x.view);
     if (x.local) xrDestroySpace(x.local);
     if (x.session) xrDestroySession(x.session);
@@ -445,7 +747,7 @@ void XrThread() {
     Xr x;
     if (InitXr(x, env)) {
         LOGI("XR pronto");
-        uint32_t frame = 0, framesInSec = 0;
+        uint32_t frame = 0, framesInSec = 0, decodedAt = 0;
         double last = NowSec();
         while (!g_quit) {
             HandleEvents(x);
@@ -454,11 +756,12 @@ void XrThread() {
             framesInSec++;
             double now = NowSec();
             if (now - last >= 1.0) {
-                Q2Pose p;
-                { std::lock_guard<std::mutex> lk(g_poseMutex); p = g_pose; }
-                LOGI("fps %.1f | cabeca pos %.3f %.3f %.3f quat %.3f %.3f %.3f %.3f | flags %u",
-                     framesInSec / (now - last), p.head[0], p.head[1], p.head[2], p.head[3], p.head[4], p.head[5],
-                     p.head[6], p.flags);
+                Q3State p;
+                { std::lock_guard<std::mutex> lk(g_stateMutex); p = g_state; }
+                LOGI("fps %.1f | faixa lida %u/s, quadro %u modo %u | cabeca %.3f %.3f %.3f | flags %u botoes %x",
+                     framesInSec / (now - last), x.decoded - decodedAt, x.frame.seq, x.frame.mode, p.head[0], p.head[1],
+                     p.head[2], p.flags, p.buttons);
+                decodedAt = x.decoded;
                 framesInSec = 0;
                 last = now;
             }
@@ -468,12 +771,23 @@ void XrThread() {
     g_vm->DetachCurrentThread();
 }
 
-// ---------------------------------------------------------------- pose por TCP
+// ---------------------------------------------------------------- TCP
+bool RecvAll(int fd, void* dst, size_t n) {
+    char* p = (char*)dst;
+    while (n > 0) {
+        ssize_t r = recv(fd, p, n, 0);
+        if (r <= 0) return false;
+        p += r;
+        n -= (size_t)r;
+    }
+    return true;
+}
+
 void ClientThread(int fd) {
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     LOGI("ponte: cliente conectado (fd %d)", fd);
-    uint32_t served = 0;
+    uint32_t states = 0, frames = 0, haptics = 0;
     while (!g_quit) {
         pollfd pfd{fd, POLLIN, 0};
         int pr = poll(&pfd, 1, 500);
@@ -481,15 +795,35 @@ void ClientThread(int fd) {
         if (pr < 0) break;
         char c;
         if (recv(fd, &c, 1, 0) != 1) break;
-        if (c != Q2_REQ_POSE) continue;
-        Q2Pose p;
-        { std::lock_guard<std::mutex> lk(g_poseMutex); p = g_pose; }
-        p.magic = Q2_MAGIC;
-        if (send(fd, &p, sizeof(p), MSG_NOSIGNAL) != (ssize_t)sizeof(p)) break;
-        if ((++served % 300) == 1) LOGI("ponte: pose enviada #%u (quadro %u)", served, p.frame);
+        if (c == Q3_REQ_STATE) {
+            Q3State s;
+            { std::lock_guard<std::mutex> lk(g_stateMutex); s = g_state; }
+            s.magic = Q3_STATE_MAGIC;
+            if (send(fd, &s, sizeof(s), MSG_NOSIGNAL) != (ssize_t)sizeof(s)) break;
+            states++;
+        } else if (c == Q3_MSG_FRAME) {
+            Q3Frame f;
+            if (!RecvAll(fd, &f, sizeof f)) break;
+            if (f.magic == Q3_FRAME_MAGIC) {
+                std::lock_guard<std::mutex> lk(g_frameMutex);
+                g_frames[f.seq % kRing] = f;
+            }
+            if ((++frames % 600) == 1) LOGI("ponte: quadro do mod #%u (seq %u modo %u)", frames, f.seq, f.mode);
+        } else if (c == Q3_MSG_HAPTIC) {
+            Q3Haptic h;
+            if (!RecvAll(fd, &h, sizeof h)) break;
+            if (h.hand < 2) {
+                std::lock_guard<std::mutex> lk(g_hapticMutex);
+                g_haptic[h.hand] = h;
+            }
+            haptics++;
+        } else {
+            LOGE("ponte: mensagem desconhecida 0x%02x; fechando", (unsigned char)c);
+            break;
+        }
     }
     close(fd);
-    LOGI("ponte: cliente saiu (%u poses)", served);
+    LOGI("ponte: cliente saiu (%u estados, %u quadros, %u vibracoes)", states, frames, haptics);
 }
 
 void PoseServerThread() {
@@ -498,14 +832,14 @@ void PoseServerThread() {
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     sockaddr_in a{};
     a.sin_family = AF_INET;
-    a.sin_port = htons(Q2_PORT);
+    a.sin_port = htons(Q3_PORT);
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (bind(ls, (sockaddr*)&a, sizeof(a)) != 0 || listen(ls, 4) != 0) {
-        LOGE("ponte: bind/listen na porta %d falhou", Q2_PORT);
+        LOGE("ponte: bind/listen na porta %d falhou", Q3_PORT);
         close(ls);
         return;
     }
-    LOGI("ponte: ouvindo 127.0.0.1:%d", Q2_PORT);
+    LOGI("ponte: ouvindo 127.0.0.1:%d", Q3_PORT);
     while (!g_quit) {
         pollfd pfd{ls, POLLIN, 0};
         if (poll(&pfd, 1, 500) <= 0) continue;

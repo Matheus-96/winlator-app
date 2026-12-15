@@ -1,0 +1,66 @@
+// Protocolo da ponte da Q3 (CoC Standalone): mod no Wine (x86) <-> app Android (fork do Winlator).
+// Copia identica em coc-vr/src/cocvr/q3proto.h (origem) e winlator-vr/app/src/main/cpp/xrbridge/q3proto.h.
+// TCP em 127.0.0.1:Q3_PORT. Mensagens do cliente: 1 byte de tipo + carga.
+//   'S' (sem carga)       -> o servidor responde um Q3State
+//   'F' + Q3Frame         -> dados do quadro que o mod vai apresentar (sem resposta)
+//   'H' + Q3Haptic        -> vibracao de um controle (sem resposta)
+// Faixa na imagem: ultimas Q3_STRIP_ROWS linhas da janela (o app le a do meio e as pinta de preto), a partir de x = 0. 48 celulas de Q3_STRIP_CELL px:
+// 8 bits do marcador Q3_STRIP_MARK, 32 bits de seq e 8 bits de verificacao (xor dos bytes de seq ^ 0x5A), MSB primeiro.
+// Celula clara (255) = 1, escura (0) = 0. O app le seq e usa o Q3Frame de mesmo seq.
+#pragma once
+#include <stdint.h>
+
+#define Q3_PORT 47777
+#define Q3_STATE_MAGIC 0x53503351u /* "Q3PS" */
+#define Q3_FRAME_MAGIC 0x52463351u /* "Q3FR" */
+#define Q3_REQ_STATE 'S'
+#define Q3_MSG_FRAME 'F'
+#define Q3_MSG_HAPTIC 'H'
+#define Q3_BTN_COUNT 11   /* mesma ordem de vr::Btn: A B X Y Menu LStick RStick LTrig RTrig LGrip RGrip */
+#define Q3_STRIP_CELL 4
+#define Q3_STRIP_ROWS 6
+#define Q3_STRIP_BITS 48
+#define Q3_STRIP_MARK 0xB2u
+
+#define Q3_MODE_NONE 0
+#define Q3_MODE_STEREO 1   /* metade esquerda = olho esquerdo, direita = direito; camada de projecao */
+#define Q3_MODE_PANEL 2    /* imagem inteira num quad parado no espaco LOCAL */
+
+#pragma pack(push, 4)
+typedef struct Q3State {
+    uint32_t magic;
+    uint32_t frame;          // quadro do laco OpenXR
+    int64_t displayTime;     // XrTime (ns) previsto para o quadro
+    float head[7];           // VIEW em LOCAL: pos xyz (m), quat xyzw
+    float eye[2][7];         // olhos (xrLocateViews) em LOCAL
+    float fov[2][4];         // angleLeft, angleRight, angleUp, angleDown (rad)
+    uint32_t sessionState;   // XrSessionState
+    uint32_t flags;          // bit0: cabeca valida; bit1: imagem da janela em uso; bit2: controles com foco
+    float stick[4];          // lx ly rx ry (-1..1, y > 0 = frente)
+    uint32_t buttons;        // bit i = botao i apertado
+    uint32_t presses[Q3_BTN_COUNT];   // bordas de subida acumuladas
+    float trigger[2], squeeze[2];      // [0] = esquerda
+} Q3State;
+
+typedef struct Q3Frame {
+    uint32_t magic;
+    uint32_t seq;
+    uint32_t mode;           // Q3_MODE_*
+    float eye[2][7];         // pose (LOCAL) com que cada olho foi desenhado: pos xyz, quat xyzw
+    float tanH, tanV;        // meia-abertura simetrica da projecao dos dois olhos
+    float quad[7];           // painel: pose em LOCAL
+    float quadSize[2];       // painel: largura, altura (m)
+} Q3Frame;
+
+typedef struct Q3Haptic {
+    uint32_t hand;           // 0 = esquerda
+    float amplitude;         // 0..1
+    float seconds;
+} Q3Haptic;
+#pragma pack(pop)
+
+#ifdef __cplusplus
+static_assert(sizeof(Q3State) == 140 + 16 + 4 + 4 * Q3_BTN_COUNT + 16, "Q3State");
+static_assert(sizeof(Q3Frame) == 12 + 56 + 8 + 28 + 8, "Q3Frame");
+static_assert(sizeof(Q3Haptic) == 12, "Q3Haptic");
+#endif
