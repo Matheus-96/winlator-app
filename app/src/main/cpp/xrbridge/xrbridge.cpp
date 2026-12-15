@@ -60,6 +60,11 @@ Q3Frame g_frames[kRing];
 
 std::mutex g_hapticMutex;
 Q3Haptic g_haptic[2] = {};   // pedido pendente por mao (amplitude 0 = nenhum)
+// Q6: legenda 3D recebida do mod (a imagem so chega quando o texto muda; a transparencia chega a cada passo do fade)
+std::mutex g_subMutex;
+Q3Sub g_subHdr{};
+std::vector<unsigned char> g_subImg;   // ultima imagem RGBA recebida (linhas de cima para baixo)
+bool g_subImgNew = false;
 const double kCycleStep = 45.0;   // rodada 20: duracao de cada passo do ciclo de clock (s)
 void Buzz(float amp, float sec);
 
@@ -222,6 +227,15 @@ struct Xr {
     double cycleStart = 0;   // ciclo automatico (clique dos dois analogicos): base 45 s, depois niveis 1, 2, 3 a cada 45 s
     int cycleShown = 0;
     bool cycleOk = false;
+
+    // legenda 3D (Q6)
+    Sc sub;
+    bool subFailed = false, subUpload = false, subShown = false, subFollowing = false;
+    float subYaw = 0;
+    double subT = 0;
+    unsigned subDone = 0;
+    std::vector<unsigned char> subFull, subTmp;
+    int subW = 0, subH = 0;
 
     // vinheta (Q4)
     Sc vig;
@@ -849,6 +863,70 @@ void Clear(Sc& sc, float r, float g, float b) {
     xrReleaseSwapchainImage(sc.swapchain, &ri);
 }
 
+// Q6: legenda 3D no espaco LOCAL (mesma logica do mod no PC): segue a posicao da cabeca; no giro so depois de followDeg, deslizando
+// ate a frente. A imagem e reenviada ao swapchain quando o texto ou o passo do fade mudam. false = nada a mostrar.
+bool SubLayer(Xr& x, const XrPosef& head, bool headValid, XrCompositionLayerQuad& q) {
+    Q3Sub h; bool fresh = false;
+    {
+        std::lock_guard<std::mutex> lk(g_subMutex);
+        h = g_subHdr;
+        if (g_subImgNew) { x.subFull.swap(g_subImg); x.subW = (int)h.w; x.subH = (int)h.h; g_subImgNew = false; fresh = true; }
+    }
+    const double now = NowSec();
+    const float dt = x.subT > 0 ? (float)std::fmin(0.1, now - x.subT) : 0.0f;
+    x.subT = now;
+    if (h.magic != Q3_SUB_MAGIC || x.subFailed || !headValid || h.alpha <= 0.0f || x.subFull.empty() || x.subW <= 0) { x.subShown = false; return false; }
+    // direcao da cabeca: -Z rodado pelo quaternion
+    const XrQuaternionf& o = head.orientation;
+    const float fx = -2.0f * (o.x * o.z + o.w * o.y), fz = -(1.0f - 2.0f * (o.x * o.x + o.y * o.y));
+    const bool level = fx * fx + fz * fz > 0.05f;
+    const float headYaw = level ? std::atan2(-fx, -fz) : x.subYaw;
+    if (!x.subShown) { x.subYaw = headYaw; x.subFollowing = false; }
+    float diff = headYaw - x.subYaw;
+    while (diff > 3.14159265f) diff -= 6.2831853f;
+    while (diff < -3.14159265f) diff += 6.2831853f;
+    if (std::fabs(diff) > h.followDeg / 57.29578f) x.subFollowing = true;
+    if (x.subFollowing) { x.subYaw += diff * (1.0f - std::exp(-4.0f * dt)); if (std::fabs(diff) < 0.05f) x.subFollowing = false; }
+    if (h.serial != x.subDone || fresh) {
+        if (!x.sub.swapchain && !MakeSwapchain(x, x.sub, x.subW, x.subH, "legenda")) { x.subFailed = true; LOGE("legenda 3D desligada (falha ao criar o swapchain)"); return false; }
+        const unsigned k = (unsigned)(h.alpha * 256 + 0.5f);
+        const size_t n = (size_t)x.subW * x.subH * 4, row = (size_t)x.subW * 4;
+        x.subTmp.resize(n);
+        for (int r = 0; r < x.subH; r++) {   // GL: linha 0 = embaixo; os dados vem de cima para baixo
+            const unsigned char* s = x.subFull.data() + (size_t)(x.subH - 1 - r) * row; unsigned char* d = x.subTmp.data() + (size_t)r * row;
+            if (k >= 256) memcpy(d, s, row); else for (size_t i = 0; i < row; i++) d[i] = (unsigned char)(s[i] * k >> 8);   // pre-multiplicada: os 4 canais
+        }
+        uint32_t idx = 0;
+        XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+        XrSwapchainImageWaitInfo wsi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+        wsi.timeout = 100 * 1000000LL;
+        if (XR_FAILED(xrAcquireSwapchainImage(x.sub.swapchain, &ai, &idx)) || xrWaitSwapchainImage(x.sub.swapchain, &wsi) != XR_SUCCESS) return false;
+        glBindTexture(GL_TEXTURE_2D, x.sub.images[idx].image);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x.subW, x.subH, GL_RGBA, GL_UNSIGNED_BYTE, x.subTmp.data());
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glFlush();
+        XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        xrReleaseSwapchainImage(x.sub.swapchain, &ri);
+        x.subDone = h.serial;
+        static bool logged = false; if (!logged) { logged = true; LOGI("legenda 3D pronta (%dx%d)", x.subW, x.subH); }
+    }
+    if (!x.sub.swapchain) return false;
+    x.subShown = true;
+    const float p = h.pitchDeg / 57.29578f, hd = h.distM * std::cos(p);
+    const float cy = std::cos(x.subYaw / 2), sy = std::sin(x.subYaw / 2), cp = std::cos(-p / 2), sp = std::sin(-p / 2);
+    q = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+    q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    q.space = x.local;
+    q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    q.subImage.swapchain = x.sub.swapchain;
+    q.subImage.imageRect = {{0, 0}, {x.sub.w, x.sub.h}};
+    q.pose.orientation = {cy * sp, sy * cp, -sy * sp, cy * cp};
+    q.pose.position = {head.position.x - std::sin(x.subYaw) * hd, head.position.y - h.distM * std::sin(p), head.position.z - std::cos(x.subYaw) * hd};
+    q.size = {h.widthM, h.widthM * (float)x.subH / (float)x.subW};
+    return true;
+}
+
 void Frame(Xr& x, uint32_t frameIndex) {
     XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};
     XrFrameState fs{XR_TYPE_FRAME_STATE};
@@ -904,8 +982,8 @@ void Frame(Xr& x, uint32_t frameIndex) {
     XrCompositionLayerProjectionView pv[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
                                                {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
     XrCompositionLayerProjection proj{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-    XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD}, vig{XR_TYPE_COMPOSITION_LAYER_QUAD};
-    const XrCompositionLayerBaseHeader* layers[2] = {nullptr, nullptr};
+    XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD}, vig{XR_TYPE_COMPOSITION_LAYER_QUAD}, subq{XR_TYPE_COMPOSITION_LAYER_QUAD};
+    const XrCompositionLayerBaseHeader* layers[3] = {nullptr, nullptr, nullptr};
     uint32_t layerCount = 0;
 
     if (fs.shouldRender && nv == 2 && (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT)) {
@@ -968,6 +1046,8 @@ void Frame(Xr& x, uint32_t frameIndex) {
                     layers[layerCount++] = (XrCompositionLayerBaseHeader*)&vig;
                 }
             }
+            // Q6: legenda por cima de tudo (depois da vinheta, para nao escurece-la)
+            if (st3 && SubLayer(x, hl.pose, headValid, subq)) layers[layerCount++] = (XrCompositionLayerBaseHeader*)&subq;
         }
     }
 
@@ -1026,6 +1106,7 @@ void Shutdown(Xr& x) {
     for (Sc& sc : x.eyes) DestroySc(sc);
     DestroySc(x.panel);
     DestroySc(x.vig);
+    DestroySc(x.sub);
     for (auto& hs : x.poseSpace)
         for (XrSpace s : hs)
             if (s) xrDestroySpace(s);
@@ -1128,6 +1209,18 @@ void ClientThread(int fd) {
                 g_haptic[h.hand] = h;
             }
             haptics++;
+        } else if (c == Q3_MSG_SUB) {
+            Q3Sub h;
+            if (!RecvAll(fd, &h, sizeof h)) break;
+            if (h.magic != Q3_SUB_MAGIC || h.bytes > (16u << 20) || (h.bytes && h.bytes != h.w * h.h * 4u)) { LOGE("ponte: legenda invalida; fechando"); break; }
+            std::vector<unsigned char> img(h.bytes);
+            if (h.bytes && !RecvAll(fd, img.data(), h.bytes)) break;
+            {
+                std::lock_guard<std::mutex> lk(g_subMutex);
+                g_subHdr = h;
+                if (h.bytes) { g_subImg.swap(img); g_subImgNew = true; }
+            }
+            static unsigned subs = 0; if (subs++ < 40) LOGI("ponte: legenda 3D #%u (alpha %.1f, %u bytes)", subs, h.alpha, h.bytes);
         } else {
             LOGE("ponte: mensagem desconhecida 0x%02x; fechando", (unsigned char)c);
             break;

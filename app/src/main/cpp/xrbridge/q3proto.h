@@ -4,6 +4,7 @@
 //   'S' (sem carga)       -> o servidor responde um Q3State
 //   'F' + Q3Frame         -> dados do quadro que o mod vai apresentar (sem resposta)
 //   'H' + Q3Haptic        -> vibracao de um controle (sem resposta)
+//   'U' + Q3Sub + imagem  -> Q6: legenda 3D (sem resposta); a imagem so vem quando o texto muda (Q3Sub.bytes = w*h*4, 0 = so a transparencia)
 // Faixa na imagem: ultimas Q3_STRIP_ROWS linhas da janela, a partir de x = 0 (o app a le e pinta essas linhas de preto). Desde a Qp-A2,
 // a mesma faixa tambem nos outros tres cantos (o app descarta a imagem se diferirem = partes de quadros diferentes). 48 celulas de Q3_STRIP_CELL px:
 // 8 bits do marcador Q3_STRIP_MARK, 32 bits de seq e 8 bits de verificacao (xor dos bytes de seq ^ 0x5A), MSB primeiro.
@@ -17,6 +18,8 @@
 #define Q3_REQ_STATE 'S'
 #define Q3_MSG_FRAME 'F'
 #define Q3_MSG_HAPTIC 'H'
+#define Q3_MSG_SUB 'U'
+#define Q3_SUB_MAGIC 0x42533651u /* "Q6SB" */
 #define Q3_BTN_COUNT 11   /* mesma ordem de vr::Btn: A B X Y Menu LStick RStick LTrig RTrig LGrip RGrip */
 #define Q3_STRIP_CELL 4
 #define Q3_STRIP_ROWS 6
@@ -60,10 +63,19 @@ typedef struct Q3Haptic {
     float amplitude;         // 0..1
     float seconds;
 } Q3Haptic;
+typedef struct Q3Sub {
+    uint32_t magic;
+    uint32_t serial;
+    float alpha;             // 0 = esconde; 0..1 = opacidade (fade em passos de 0,1)
+    uint32_t bytes;          // tamanho da imagem RGBA (pre-multiplicada, linhas de cima para baixo) que segue; 0 = mantem a anterior
+    uint32_t w, h;
+    float distM, pitchDeg, widthM, followDeg;   // [Subtitles] DistanceCm/100, PitchDeg, WidthCm/100, FollowDeg
+} Q3Sub;
 #pragma pack(pop)
 
 #ifdef __cplusplus
 static_assert(sizeof(Q3State) == 140 + 16 + 4 + 4 * Q3_BTN_COUNT + 16 + 56, "Q3State");
 static_assert(sizeof(Q3Frame) == 12 + 56 + 8 + 28 + 8 + 4, "Q3Frame");
 static_assert(sizeof(Q3Haptic) == 12, "Q3Haptic");
+static_assert(sizeof(Q3Sub) == 40, "Q3Sub");
 #endif
