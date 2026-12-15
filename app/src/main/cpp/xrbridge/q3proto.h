@@ -4,7 +4,8 @@
 //   'S' (sem carga)       -> o servidor responde um Q3State
 //   'F' + Q3Frame         -> dados do quadro que o mod vai apresentar (sem resposta)
 //   'H' + Q3Haptic        -> vibracao de um controle (sem resposta)
-// Faixa na imagem: ultimas Q3_STRIP_ROWS linhas da janela (o app le a do meio e as pinta de preto), a partir de x = 0. 48 celulas de Q3_STRIP_CELL px:
+// Faixa na imagem: ultimas Q3_STRIP_ROWS linhas da janela, a partir de x = 0 (o app a le e pinta essas linhas de preto). Desde a Qp-A2,
+// a mesma faixa tambem nos outros tres cantos (o app descarta a imagem se diferirem = partes de quadros diferentes). 48 celulas de Q3_STRIP_CELL px:
 // 8 bits do marcador Q3_STRIP_MARK, 32 bits de seq e 8 bits de verificacao (xor dos bytes de seq ^ 0x5A), MSB primeiro.
 // Celula clara (255) = 1, escura (0) = 0. O app le seq e usa o Q3Frame de mesmo seq.
 #pragma once

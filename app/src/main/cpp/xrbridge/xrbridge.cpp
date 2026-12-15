@@ -113,11 +113,12 @@ const char* kFS =
     "in vec2 vUv;\n"
     "uniform sampler2D uTex;\n"
     "uniform float uMaskV;\n"
+    "uniform float uMaskT;\n"   // Qp-A2: faixas tambem no topo
     "uniform int uLinear;\n"
     "out vec4 oColor;\n"
     "void main(){\n"
     "  vec3 c = texture(uTex, vUv).rgb;\n"
-    "  if (vUv.y > uMaskV) c = vec3(0.0);\n"
+    "  if (vUv.y > uMaskV || vUv.y < uMaskT) c = vec3(0.0);\n"
     "  if (uLinear == 1) c = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));\n"
     "  oColor = vec4(c, 1.0);\n"
     "}\n";
@@ -128,8 +129,16 @@ const char* kStripFS =
     "uniform highp sampler2D uTex;\n"
     "uniform int uRow;\n"
     "uniform int uCell;\n"
+    "uniform int uX0;\n"   // Qp-A2: coluna inicial da faixa (cantos da direita)
     "out vec4 oColor;\n"
-    "void main(){ oColor = texelFetch(uTex, ivec2(int(gl_FragCoord.x) * uCell + uCell / 2, uRow), 0); }\n";
+    "void main(){ oColor = texelFetch(uTex, ivec2(uX0 + int(gl_FragCoord.x) * uCell + uCell / 2, uRow), 0); }\n";
+// Qp-A2: copia exata (linha a linha) da janela para a textura propria do app
+const char* kCopyFS =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "uniform highp sampler2D uTex;\n"
+    "out vec4 oColor;\n"
+    "void main(){ oColor = texelFetch(uTex, ivec2(gl_FragCoord.xy), 0); }\n";
 // Q4: vinheta de conforto (igual a do PC): preto pre-multiplicado, alfa radial de kVigClear a kVigEdge da meia-largura
 const int kVigN = 512;
 const float kVigHalf = 2.0f, kVigClear = 0.29f, kVigEdge = 0.44f;
@@ -225,8 +234,17 @@ struct Xr {
     EGLContext ctx = EGL_NO_CONTEXT;
     EGLSurface surf = EGL_NO_SURFACE;
     GLuint prog = 0, vao = 0, stripProg = 0, stripTex = 0, stripFbo = 0;
-    GLint uOffScale = -1, uMaskV = -1, uLinear = -1, uRow = -1, uCell = -1, uVig = -1;
-    GLuint vigProg = 0;
+    GLint uOffScale = -1, uMaskV = -1, uMaskT = -1, uLinear = -1, uRow = -1, uCell = -1, uX0 = -1, uVig = -1;
+    GLuint vigProg = 0, copyProg = 0;
+
+    // Qp-A2: o Vortek reescreve o AHB da janela sem sincronizar com o app (e avisa antes de a GPU terminar). Com debug.cocxr.sync
+    // diferente de 0 (padrao), o app so aceita um quadro com a faixa igual nos quatro cantos, copia-o para snapTex, confere a
+    // faixa na copia e so entao redesenha os olhos a partir dela; nos quadros do headset sem quadro novo, reenvia as imagens anteriores.
+    bool sync = true;
+    GLuint snapTex = 0, snapFbo = 0;
+    int snapW = 0, snapH = 0;
+    uint32_t shownSeq = 0, tornLive = 0, tornCopy = 0, fresh = 0, noTop = 0;
+    bool eyesDrawn = false, panelDrawn = false;
 
     AHardwareBuffer* buf = nullptr;
     EGLImageKHR image = EGL_NO_IMAGE_KHR;
@@ -262,10 +280,13 @@ bool InitEgl(Xr& x) {
     x.prog = Link(kVS, kFS);
     x.uOffScale = glGetUniformLocation(x.prog, "uOffScale");
     x.uMaskV = glGetUniformLocation(x.prog, "uMaskV");
+    x.uMaskT = glGetUniformLocation(x.prog, "uMaskT");
+    x.copyProg = Link(kVS, kCopyFS);
     x.uLinear = glGetUniformLocation(x.prog, "uLinear");
     x.stripProg = Link(kVS, kStripFS);
     x.uRow = glGetUniformLocation(x.stripProg, "uRow");
     x.uCell = glGetUniformLocation(x.stripProg, "uCell");
+    x.uX0 = glGetUniformLocation(x.stripProg, "uX0");
     x.vigProg = Link(kVS, kVigFS);
     x.uVig = glGetUniformLocation(x.vigProg, "uVig");
     glGenVertexArrays(1, &x.vao);
@@ -283,7 +304,15 @@ bool InitEgl(Xr& x) {
     return true;
 }
 
+void DropSnap(Xr& x) {
+    if (x.snapFbo) { glDeleteFramebuffers(1, &x.snapFbo); x.snapFbo = 0; }
+    if (x.snapTex) { glDeleteTextures(1, &x.snapTex); x.snapTex = 0; }
+    x.snapW = x.snapH = 0;
+    x.shownSeq = 0; x.eyesDrawn = x.panelDrawn = false;
+}
+
 void DropImage(Xr& x) {
+    DropSnap(x);
     if (x.tex) { glDeleteTextures(1, &x.tex); x.tex = 0; }
     if (x.image != EGL_NO_IMAGE_KHR) { eglDestroyImageKHR(x.dpy, x.image); x.image = EGL_NO_IMAGE_KHR; }
     if (x.buf) { AHardwareBuffer_release(x.buf); x.buf = nullptr; }
@@ -582,9 +611,9 @@ void SyncControls(Xr& x, Q3State& st) {
     memcpy(st.presses, x.presses, sizeof st.presses);
 }
 
-// Le a faixa da ultima linha. true = seq valido. row = linha lida (diagnostico de inversao).
-bool ReadStrip(Xr& x, int row, uint32_t* seq) {
-    if (!x.tex || x.texW < Q3_STRIP_BITS * Q3_STRIP_CELL || x.texH < 2) return false;
+// Le a faixa na linha row de tex (janela ou copia; as duas com a linha 0 = topo), a partir da coluna x0. true = seq valido.
+bool ReadStrip(Xr& x, GLuint tex, int row, uint32_t* seq, int x0 = 0) {
+    if (!tex || x.texW < Q3_STRIP_BITS * Q3_STRIP_CELL || x.texH < 2) return false;
     glBindFramebuffer(GL_FRAMEBUFFER, x.stripFbo);
     glViewport(0, 0, Q3_STRIP_BITS, 1);
     glDisable(GL_SCISSOR_TEST);
@@ -593,8 +622,9 @@ bool ReadStrip(Xr& x, int row, uint32_t* seq) {
     glUseProgram(x.stripProg);
     glUniform1i(x.uRow, row);
     glUniform1i(x.uCell, Q3_STRIP_CELL);
+    glUniform1i(x.uX0, x0);
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, x.tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
     glBindVertexArray(x.vao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     unsigned char px[Q3_STRIP_BITS * 4];
@@ -618,10 +648,10 @@ bool ReadStrip(Xr& x, int row, uint32_t* seq) {
 void UpdateFrame(Xr& x) {
     uint32_t seq = 0;
     const int lastRow = (x.winH > 0 && x.winH <= x.texH ? x.winH : x.texH) - 1;
-    if (!ReadStrip(x, lastRow - Q3_STRIP_ROWS / 2, &seq)) {
+    if (!ReadStrip(x, x.tex, lastRow - Q3_STRIP_ROWS / 2, &seq)) {
         if (x.decodeFails++ % 360 == 0) {
             uint32_t s2 = 0;
-            const bool top = ReadStrip(x, Q3_STRIP_ROWS / 2, &s2);
+            const bool top = ReadStrip(x, x.tex, Q3_STRIP_ROWS / 2, &s2);
             LOGI("faixa: nao lida na ultima linha (%u falhas)%s", x.decodeFails, top ? "; LIDA NA PRIMEIRA: imagem invertida" : "");
         }
         return;
@@ -641,8 +671,96 @@ void UpdateFrame(Xr& x) {
     x.decoded++;
 }
 
+// Qp-A2: textura propria do tamanho da janela (mesma orientacao: linha 0 = topo)
+bool EnsureSnap(Xr& x) {
+    if (x.snapTex && x.snapW == x.texW && x.snapH == x.texH) return true;
+    DropSnap(x);
+    glGenTextures(1, &x.snapTex);
+    glBindTexture(GL_TEXTURE_2D, x.snapTex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, x.texW, x.texH);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glGenFramebuffers(1, &x.snapFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, x.snapFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, x.snapTex, 0);
+    const bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (!ok) { LOGE("FBO da copia incompleto"); DropSnap(x); return false; }
+    x.snapW = x.texW; x.snapH = x.texH;
+    LOGI("copia da janela: %dx%d", x.snapW, x.snapH);
+    return true;
+}
+
+void CopyToSnap(Xr& x) {
+    glBindFramebuffer(GL_FRAMEBUFFER, x.snapFbo);
+    glViewport(0, 0, x.snapW, x.snapH);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glUseProgram(x.copyProg);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, x.tex);
+    glBindVertexArray(x.vao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindVertexArray(0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+// Qp-A2: os outros tres cantos (direita embaixo, esquerda em cima, direita em cima) tem o mesmo seq do rodape esquerdo?
+// 0 = sim, 1 = algum difere (imagem com partes de quadros diferentes), -1 = sem faixa nos cantos (mod antigo).
+int CornersMatch(Xr& x, GLuint tex, int botRow, int topRow, int rightX, uint32_t seq) {
+    const int rows[3] = {botRow, topRow, topRow}, xs[3] = {rightX, 0, rightX};
+    for (int i = 0; i < 3; i++) {
+        uint32_t s = 0;
+        if (!ReadStrip(x, tex, rows[i], &s, xs[i])) return i == 0 ? -1 : 1;
+        if (s != seq) return 1;
+    }
+    return 0;
+}
+
+// Qp-A2: aceita um quadro novo so se estiver inteiro (faixa igual nos quatro cantos, na janela e na copia).
+// true = x.frame e a copia mudaram: redesenhar os olhos/painel a partir de snapTex.
+bool UpdateFrameSync(Xr& x) {
+    const int lastRow = (x.winH > 0 && x.winH <= x.texH ? x.winH : x.texH) - 1, botRow = lastRow - Q3_STRIP_ROWS / 2, topRow = Q3_STRIP_ROWS / 2;
+    const int rightX = (x.winW > 0 && x.winW <= x.texW ? x.winW : x.texW) - Q3_STRIP_BITS * Q3_STRIP_CELL;
+    uint32_t sb = 0;
+    if (!ReadStrip(x, x.tex, botRow, &sb)) {
+        if (x.decodeFails++ % 360 == 0) LOGI("faixa: nao lida no rodape (%u falhas)", x.decodeFails);
+        return false;
+    }
+    if (sb == x.shownSeq && x.haveFrame) return false;   // nada novo
+    const int cm = CornersMatch(x, x.tex, botRow, topRow, rightX, sb);
+    const bool corners = cm >= 0;
+    if (!corners) { if (x.noTop++ % 360 == 0) LOGI("faixa: sem faixa nos cantos (mod antigo?): aceito so pelo rodape (%u vezes)", x.noTop); }
+    else if (cm) { x.tornLive++; return false; }   // o Vortek esta escrevendo: tenta no proximo quadro do headset
+    Q3Frame f;
+    {
+        std::lock_guard<std::mutex> lk(g_frameMutex);
+        f = g_frames[sb % kRing];
+    }
+    if (f.magic != Q3_FRAME_MAGIC || f.seq != sb) {
+        if (x.missing++ % 360 == 0) LOGI("faixa: seq %u sem dados do mod (%u vezes)", sb, x.missing);
+        return false;
+    }
+    if (!EnsureSnap(x)) return false;
+    CopyToSnap(x);
+    uint32_t cb = 0;
+    if (!ReadStrip(x, x.snapTex, botRow, &cb) || cb != sb || (corners && CornersMatch(x, x.snapTex, botRow, topRow, rightX, sb) != 0)) { x.tornCopy++; return false; }
+    if (!x.haveFrame || f.mode != x.frame.mode) LOGI("quadro %u: modo %s, tan %.3f %.3f", sb, f.mode == Q3_MODE_STEREO ? "ESTEREO" : f.mode == Q3_MODE_PANEL ? "painel" : "nenhum", f.tanH, f.tanV);
+    x.frame = f;
+    x.haveFrame = true;
+    x.shownSeq = sb;
+    x.decoded++;
+    x.fresh++;
+    return true;
+}
+
 // Desenha a imagem (u de off a off+scale) num swapchain.
-void Blit(Xr& x, Sc& sc, float off, float scale) {
+void Blit(Xr& x, Sc& sc, float off, float scale, GLuint src) {
     uint32_t idx = 0;
     XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
     xrAcquireSwapchainImage(sc.swapchain, &ai, &idx);
@@ -657,9 +775,10 @@ void Blit(Xr& x, Sc& sc, float off, float scale) {
     glUseProgram(x.prog);
     glUniform2f(x.uOffScale, off, scale);
     glUniform1f(x.uMaskV, x.texH > 0 ? 1.0f - (float)Q3_STRIP_ROWS / (float)x.texH : 2.0f);
+    glUniform1f(x.uMaskT, x.texH > 0 ? (float)Q3_STRIP_ROWS / (float)x.texH : -1.0f);
     glUniform1i(x.uLinear, x.linear ? 1 : 0);
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, x.tex);
+    glBindTexture(GL_TEXTURE_2D, src);
     glBindVertexArray(x.vao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     glBindVertexArray(0);
@@ -790,12 +909,15 @@ void Frame(Xr& x, uint32_t frameIndex) {
     uint32_t layerCount = 0;
 
     if (fs.shouldRender && nv == 2 && (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT)) {
-        if (x.tex) UpdateFrame(x);
+        bool fresh = true;   // sem sync: redesenha a cada quadro do headset direto da janela (como na Q3/Q4)
+        if (x.tex) { if (x.sync) fresh = UpdateFrameSync(x); else UpdateFrame(x); }
         const bool mod = x.tex && x.haveFrame;
+        const bool fromSnap = mod && x.sync && x.snapTex;   // Qp-A2: olhos e painel saem da copia conferida
+        const GLuint src = fromSnap ? x.snapTex : x.tex;
         if (mod && x.frame.mode == Q3_MODE_PANEL) {
             if (!x.panel.swapchain) MakeSwapchain(x, x.panel, x.texW > 0 ? x.texW : 1024, x.texH > 0 ? x.texH : 768, "painel");
             if (x.panel.swapchain) {
-                Blit(x, x.panel, 0.0f, 1.0f);
+                if (!fromSnap || fresh || !x.panelDrawn) { Blit(x, x.panel, 0.0f, 1.0f, src); x.panelDrawn = true; }   // sem quadro novo: a imagem anterior do swapchain vale
                 quad.space = x.local;
                 quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
                 quad.subImage.swapchain = x.panel.swapchain;
@@ -811,7 +933,7 @@ void Frame(Xr& x, uint32_t frameIndex) {
             const float aH = st3 ? std::atan(x.frame.tanH) : 0.0f, aV = st3 ? std::atan(x.frame.tanV) : 0.0f;
             for (int e = 0; e < 2; e++) {
                 Sc& sc = x.eyes[e];
-                if (x.tex) Blit(x, sc, e == 0 ? 0.0f : 0.5f, 0.5f);
+                if (x.tex) { if (!fromSnap || fresh || !x.eyesDrawn) Blit(x, sc, e == 0 ? 0.0f : 0.5f, 0.5f, src); }
                 else if (e == 0) Clear(sc, 0.05f, 0.25f, 0.05f);  // sem janela: verde escuro / roxo escuro
                 else Clear(sc, 0.25f, 0.05f, 0.25f);
                 pv[e].pose = st3 ? ToPose(x.frame.eye[e]) : views[e].pose;
@@ -820,6 +942,7 @@ void Frame(Xr& x, uint32_t frameIndex) {
                 pv[e].subImage.imageRect.offset = {0, 0};
                 pv[e].subImage.imageRect.extent = {sc.w, sc.h};
             }
+            if (x.tex) x.eyesDrawn = true;
             proj.space = x.local;
             proj.viewCount = 2;
             proj.views = pv;
@@ -925,7 +1048,7 @@ void XrThread() {
     Xr x;
     if (InitXr(x, env)) {
         LOGI("XR pronto");
-        uint32_t frame = 0, framesInSec = 0, decodedAt = 0;
+        uint32_t frame = 0, framesInSec = 0, decodedAt = 0, freshAt = 0, tornLiveAt = 0, tornCopyAt = 0;
         double last = NowSec();
         while (!g_quit) {
             HandleEvents(x);
@@ -940,6 +1063,15 @@ void XrThread() {
                 LOGI("fps %.1f | faixa lida %u/s, quadro %u modo %u | cabeca %.3f %.3f %.3f | flags %u botoes %x | mao E %.2f %.2f %.2f D %.2f %.2f %.2f | vinheta %.2f",
                      framesInSec / (now - last), x.decoded - decodedAt, x.frame.seq, x.frame.mode, p.head[0], p.head[1],
                      p.head[2], p.flags, p.buttons, p.hand[0][0], p.hand[0][1], p.hand[0][2], p.hand[1][0], p.hand[1][1], p.hand[1][2], x.vigCur);
+                // Qp-A2: quadros novos aceitos e descartados por estarem pela metade (na janela / na copia)
+                LOGI("sync %d | quadros novos %u/s | pela metade: janela %u, copia %u", x.sync ? 1 : 0, x.fresh - freshAt, x.tornLive - tornLiveAt, x.tornCopy - tornCopyAt);
+                freshAt = x.fresh; tornLiveAt = x.tornLive; tornCopyAt = x.tornCopy;
+                {   // debug.cocxr.sync: vazio/1 = com sincronia (padrao), 0 = como na Q4 (le a janela a cada quadro do headset)
+                    char v[PROP_VALUE_MAX] = {};
+                    __system_property_get("debug.cocxr.sync", v);
+                    const bool s = v[0] != '0';
+                    if (s != x.sync) { x.sync = s; x.shownSeq = 0; x.eyesDrawn = x.panelDrawn = false; LOGI("sync: %s", s ? "LIGADA" : "desligada (como na Q4)"); }
+                }
                 decodedAt = x.decoded;
                 framesInSec = 0;
                 last = now;
