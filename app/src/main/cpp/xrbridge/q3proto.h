@@ -35,7 +35,7 @@ typedef struct Q3State {
     float eye[2][7];         // olhos (xrLocateViews) em LOCAL
     float fov[2][4];         // angleLeft, angleRight, angleUp, angleDown (rad)
     uint32_t sessionState;   // XrSessionState
-    uint32_t flags;          // bit0: cabeca valida; bit1: imagem da janela em uso; bit2: controles com foco; bit3/bit4: pose da mao esquerda/direita valida
+    uint32_t flags;          // bit0: cabeca valida; bit1: imagem da janela em uso; bit2: controles com foco; bit3/bit4: pose da mao esquerda/direita valida; bits 5-7: nivel de clock pedido + 1 (0 = nenhum)
     float stick[4];          // lx ly rx ry (-1..1, y > 0 = frente)
     uint32_t buttons;        // bit i = botao i apertado
     uint32_t presses[Q3_BTN_COUNT];   // bordas de subida acumuladas

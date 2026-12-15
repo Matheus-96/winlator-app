@@ -25,11 +25,13 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/system_properties.h>
 #include <unistd.h>
 #include <time.h>
 
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -58,6 +60,8 @@ Q3Frame g_frames[kRing];
 
 std::mutex g_hapticMutex;
 Q3Haptic g_haptic[2] = {};   // pedido pendente por mao (amplitude 0 = nenhum)
+const double kCycleStep = 45.0;   // rodada 20: duracao de cada passo do ciclo de clock (s)
+void Buzz(float amp, float sec);
 
 std::mutex g_bufMutex;
 AHardwareBuffer* g_pendingBuf = nullptr;  // adquirido; a thread do XR assume a posse
@@ -200,6 +204,15 @@ struct Xr {
     XrSpace poseSpace[2][2] = {};
     uint32_t presses[Q3_BTN_COUNT] = {};
     int handLog[2] = {-1, -1};
+
+    // rodada 20: niveis de CPU/GPU (XR_EXT_performance_settings), trocados por "adb shell setprop debug.cocxr.perf N"
+    bool perfExt = false;
+    PFN_xrPerfSettingsSetPerformanceLevelEXT setPerf = nullptr;
+    int perfLevel = -1;   // -1 = nunca pedido (padrao do sistema)
+    double perfT = 0;
+    double cycleStart = 0;   // ciclo automatico (clique dos dois analogicos): base 45 s, depois niveis 1, 2, 3 a cada 45 s
+    int cycleShown = 0;
+    bool cycleOk = false;
 
     // vinheta (Q4)
     Sc vig;
@@ -409,7 +422,18 @@ bool InitXr(Xr& x, JNIEnv* env) {
         XR_CHECK(initLoader((XrLoaderInitInfoBaseHeaderKHR*)&li));
     }
 
-    const char* exts[] = {XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME, XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME};
+    const char* exts[3] = {XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME, XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME, nullptr};
+    uint32_t nExt = 2;
+    {
+        uint32_t n = 0;
+        xrEnumerateInstanceExtensionProperties(nullptr, 0, &n, nullptr);
+        std::vector<XrExtensionProperties> props(n, {XR_TYPE_EXTENSION_PROPERTIES});
+        xrEnumerateInstanceExtensionProperties(nullptr, n, &n, props.data());
+        for (auto& p : props)
+            if (!strcmp(p.extensionName, XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME)) x.perfExt = true;
+        if (x.perfExt) exts[nExt++] = XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME;
+        LOGI("XR_EXT_performance_settings: %s", x.perfExt ? "disponivel" : "AUSENTE");
+    }
     XrInstanceCreateInfoAndroidKHR ai{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
     ai.applicationVM = g_vm;
     ai.applicationActivity = g_activity;
@@ -419,9 +443,10 @@ bool InitXr(Xr& x, JNIEnv* env) {
     ci.applicationInfo.applicationVersion = 1;
     strcpy(ci.applicationInfo.engineName, "Winlator");
     ci.applicationInfo.apiVersion = XR_API_VERSION_1_0;
-    ci.enabledExtensionCount = 2;
+    ci.enabledExtensionCount = nExt;
     ci.enabledExtensionNames = exts;
     XR_CHECK(xrCreateInstance(&ci, &x.instance));
+    if (x.perfExt) xrGetInstanceProcAddr(x.instance, "xrPerfSettingsSetPerformanceLevelEXT", (PFN_xrVoidFunction*)&x.setPerf);
 
     XrInstanceProperties ip{XR_TYPE_INSTANCE_PROPERTIES};
     xrGetInstanceProperties(x.instance, &ip);
@@ -743,6 +768,15 @@ void Frame(Xr& x, uint32_t frameIndex) {
     st.flags = (headValid ? 1u : 0u) | (x.tex ? 2u : 0u);
     SyncControls(x, st);
     LocateHands(x, fs.predictedDisplayTime, st);
+    // rodada 20: clique dos dois analogicos juntos inicia o ciclo de clock; o nivel em uso vai ao mod nos bits 5-7
+    const uint32_t sticks = (1u << 5) | (1u << 6);
+    if (x.setPerf && x.cycleOk && x.cycleStart == 0 && (st.buttons & sticks) == sticks) {
+        x.cycleStart = NowSec();
+        x.cycleShown = 0;
+        LOGI("perf: ciclo iniciado (base %.0f s, depois niveis 1, 2, 3)", kCycleStep);
+        Buzz(0.5f, 0.15f);
+    }
+    if (x.perfLevel > 0) st.flags |= (uint32_t)(x.perfLevel + 1) << 5;
     {
         std::lock_guard<std::mutex> lk(g_stateMutex);
         g_state = st;
@@ -822,6 +856,42 @@ void Frame(Xr& x, uint32_t frameIndex) {
     xrEndFrame(x.session, &ei);
 }
 
+// Rodada 20 (P2): nivel de CPU e GPU pedido ao sistema. debug.cocxr.perf: vazio = maximo (padrao), 0 = padrao do sistema (nao pede),
+// 1 = sustentado baixo, 2 = sustentado alto, 3 = maximo (boost), c = ciclo de teste. Lido a cada 1 s; o VrApi do logcat mostra o efeito.
+void Buzz(float amp, float sec) {
+    std::lock_guard<std::mutex> lk(g_hapticMutex);
+    for (uint32_t h = 0; h < 2; h++) g_haptic[h] = {h, amp, sec};
+}
+void UpdatePerf(Xr& x) {
+    const double now = NowSec();
+    if (!x.setPerf || now - x.perfT < 1.0) return;
+    x.perfT = now;
+    char v[PROP_VALUE_MAX] = {};
+    __system_property_get("debug.cocxr.perf", v);
+    int lv = v[0] ? atoi(v) : 3;   // rodada 20: padrao = maximo (aprovado: ~17% menos tempo de CPU por desenho)
+    x.cycleOk = v[0] == 'c';        // ciclo de teste pelo clique dos dois analogicos so com debug.cocxr.perf=c
+    if (x.cycleStart > 0) {   // o ciclo manda; a propriedade e ignorada. Base kCycleStep s, depois maximo (3) por 60 s
+        const double e = now - x.cycleStart;
+        lv = e < kCycleStep ? 0 : 3;
+        const int step = e < kCycleStep ? 0 : e < kCycleStep + 60 ? 1 : 2 + (int)(e - kCycleStep - 60);   // 2, 3, 4: tres pulsos fortes do fim
+        if (step != x.cycleShown && step <= 4) {
+            x.cycleShown = step;
+            LOGI("perf: ciclo passo %d (nivel %d)", step, lv);
+            if (step == 1) Buzz(0.3f, 0.1f);        // troca para o maximo: discreta
+            else if (step >= 2) Buzz(1.0f, 0.5f);   // fim: tres pulsos fortes
+        }
+    }
+    if (lv < 1 || lv > 3 || lv == x.perfLevel) {
+        if (lv == 0 && x.perfLevel > 0) { LOGI("perf: pedido zerado; o nivel %d fica ate reiniciar o app", x.perfLevel); x.perfLevel = 0; }
+        return;
+    }
+    const XrPerfSettingsLevelEXT lvl = lv == 1 ? XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT : lv == 2 ? XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT : XR_PERF_SETTINGS_LEVEL_BOOST_EXT;
+    const XrResult rc = x.setPerf(x.session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, lvl);
+    const XrResult rg = x.setPerf(x.session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, lvl);
+    LOGI("perf: nivel %d pedido (CPU %d, GPU %d)", lv, (int)rc, (int)rg);
+    x.perfLevel = lv;
+}
+
 void DestroySc(Sc& sc) {
     if (!sc.fbos.empty()) glDeleteFramebuffers((GLsizei)sc.fbos.size(), sc.fbos.data());
     if (sc.swapchain) xrDestroySwapchain(sc.swapchain);
@@ -860,6 +930,7 @@ void XrThread() {
         while (!g_quit) {
             HandleEvents(x);
             if (!x.running) { usleep(50000); continue; }
+            UpdatePerf(x);
             Frame(x, ++frame);
             framesInSec++;
             double now = NowSec();
