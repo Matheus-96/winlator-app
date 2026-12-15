@@ -41,7 +41,21 @@
         android:allowAudioPlaybackCapture="true"
         android:label="@string/app_name">
 
+        <activity android:name="com.winlator.CocSetupActivity"
+            android:label="@string/coc_app_name"
+            android:theme="@style/AppThemeDark"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:screenOrientation="sensor"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|density|navigation">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+
         <activity android:name="com.winlator.MainActivity"
+            android:label="@string/winlator_advanced_name"
             android:theme="@style/AppThemeDark"
             android:exported="true"
             android:screenOrientation="sensor"

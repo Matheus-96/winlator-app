@@ -77,6 +77,28 @@ public abstract class RootFSInstaller {
         });
     }
 
+    /** Instala o rootfs na thread atual (sem dialogo); progress recebe 0-100. Usado pelo CocSetupActivity. */
+    public static boolean installBlocking(final AppCompatActivity activity, final java.util.function.IntConsumer progress) {
+        RootFS rootFS = RootFS.find(activity);
+        final File rootDir = rootFS.getRootDir();
+        SettingsFragment.resetPreferenceVersions(activity);
+        clearRootDir(rootDir);
+        final long contentLength = TarCompressorUtils.getContentLength(TarCompressorUtils.Type.ZSTD, activity, FILENAME, rootDir);
+        AtomicLong totalSizeRef = new AtomicLong();
+        boolean success = TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, activity, FILENAME, rootDir, (file, size) -> {
+            if (size > 0) {
+                long totalSize = totalSizeRef.addAndGet(size);
+                progress.accept((int)(((float)totalSize / contentLength) * 100));
+            }
+            return file;
+        });
+        if (success) {
+            rootFS.createRFSVersionFile(LATEST_VERSION);
+            resetContainerRFSVersions(activity);
+        }
+        return success;
+    }
+
     public static void installIfNeeded(final MainActivity activity) {
         RootFS rootFS = RootFS.find(activity);
         if (!rootFS.isValid() || rootFS.getVersion() < LATEST_VERSION) install(activity);

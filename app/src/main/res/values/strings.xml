@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Winlator</string>
+    <string name="app_name">Call of Cthulhu VR</string>
+    <string name="coc_app_name">Call of Cthulhu VR</string>
+    <string name="winlator_advanced_name">Winlator (advanced)</string>
     <string name="run">Run</string>
     <string name="edit">Edit</string>
     <string name="remove">Remove</string>

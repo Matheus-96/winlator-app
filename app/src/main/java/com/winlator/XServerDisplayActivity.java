@@ -440,6 +440,13 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
         if (environment != null) environment.stopEnvironmentComponents();
 
         Intent intent = getIntent();
+        if (intent.getBooleanExtra("coc_standalone", false)) {
+            // Aberto pelo icone "Call of Cthulhu VR": sair fecha o app (nao reabre o jogo).
+            ForegroundService.stopSession(this);
+            finishAndRemoveTask();
+            Runtime.getRuntime().exit(0);
+            return;
+        }
         if (intent.hasExtra("exec_path")) {
             AppUtils.RestartApplicationOptions options = new AppUtils.RestartApplicationOptions();
             options.containerId = container.id;
