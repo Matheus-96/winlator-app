@@ -92,6 +92,7 @@ import com.winlator.xserver.ScreenInfo;
 import com.winlator.xserver.Window;
 import com.winlator.xserver.WindowManager;
 import com.winlator.xserver.XServer;
+import com.winlator.xr.XrBridge;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -136,6 +137,7 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
     public int frameRatingWindowId = -1;
     private Win32AppWorkarounds win32AppWorkarounds;
     private String screenEffectProfile;
+    private XrBridge xrBridge;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -267,6 +269,8 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
 
         setupUI();
 
+        if (this instanceof XrDisplayActivity) xrBridge = XrBridge.start(this, xServer);
+
         Executors.newSingleThreadExecutor().execute(() -> {
             if (!isGenerateWineprefix()) {
                 setupWineSystemFiles();
@@ -341,6 +345,10 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
 
     @Override
     protected void onDestroy() {
+        if (xrBridge != null) {
+            xrBridge.stop();
+            xrBridge = null;
+        }
         winHandler.stop();
         if (environment != null) environment.stopEnvironmentComponents();
         ForegroundService.stopSession(this);

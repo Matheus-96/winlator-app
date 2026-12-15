@@ -240,10 +240,10 @@ public class ShortcutsFragment extends BaseFileManagerFragment<Shortcut> {
                 actionBar.setTitle(shortcut.name);
             }
             else {
-                Intent intent = new Intent(activity, XServerDisplayActivity.class);
+                Intent intent = new Intent(activity, com.winlator.xr.XrLaunch.displayActivity(activity));
                 intent.putExtra("container_id", shortcut.container.id);
                 intent.putExtra("shortcut_path", shortcut.file.getPath());
-                activity.startActivity(intent);
+                com.winlator.xr.XrLaunch.start(activity, intent);
             }
         }
     }

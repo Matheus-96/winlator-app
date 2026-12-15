@@ -27,6 +27,10 @@ android {
         checkReleaseBuilds false
     }
 
+    buildFeatures {
+        prefab true
+    }
+
     ndkVersion '24.0.8215888'
 
     externalNativeBuild {
@@ -46,4 +50,5 @@ dependencies {
     implementation 'org.tukaani:xz:1.12'
     implementation 'org.apache.commons:commons-compress:1.28.0'
     implementation 'androidx.lifecycle:lifecycle-process:2.5.1'
+    implementation 'org.khronos.openxr:openxr_loader_for_android:1.1.63'
 }
