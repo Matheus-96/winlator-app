@@ -126,6 +126,15 @@ const char* kStripFS =
     "uniform int uCell;\n"
     "out vec4 oColor;\n"
     "void main(){ oColor = texelFetch(uTex, ivec2(int(gl_FragCoord.x) * uCell + uCell / 2, uRow), 0); }\n";
+// Q4: vinheta de conforto (igual a do PC): preto pre-multiplicado, alfa radial de kVigClear a kVigEdge da meia-largura
+const int kVigN = 512;
+const float kVigHalf = 2.0f, kVigClear = 0.29f, kVigEdge = 0.44f;
+const char* kVigFS =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "uniform vec3 uVig;\n"  // x = clear, y = edge, z = tamanho da textura
+    "out vec4 oColor;\n"
+    "void main(){ vec2 p = gl_FragCoord.xy / uVig.z * 2.0 - 1.0; oColor = vec4(0.0, 0.0, 0.0, smoothstep(uVig.x, uVig.y, length(p))); }\n";
 
 GLuint CompileShader(GLenum type, const char* src) {
     GLuint s = glCreateShader(type);
@@ -187,14 +196,24 @@ struct Xr {
     bool actionsOk = false;
     XrActionSet aset = XR_NULL_HANDLE;
     XrAction move = XR_NULL_HANDLE, turn = XR_NULL_HANDLE, btn[Q3_BTN_COUNT] = {}, val[2][2] = {}, haptic[2] = {};
+    XrAction pose[2][2] = {};          // Q4: [mao][0 = grip, 1 = aim]
+    XrSpace poseSpace[2][2] = {};
     uint32_t presses[Q3_BTN_COUNT] = {};
+    int handLog[2] = {-1, -1};
+
+    // vinheta (Q4)
+    Sc vig;
+    bool vigReady = false, vigFailed = false;
+    float vigCur = 0;
+    double vigT = 0;
 
     EGLDisplay dpy = EGL_NO_DISPLAY;
     EGLConfig cfg = nullptr;
     EGLContext ctx = EGL_NO_CONTEXT;
     EGLSurface surf = EGL_NO_SURFACE;
     GLuint prog = 0, vao = 0, stripProg = 0, stripTex = 0, stripFbo = 0;
-    GLint uOffScale = -1, uMaskV = -1, uLinear = -1, uRow = -1, uCell = -1;
+    GLint uOffScale = -1, uMaskV = -1, uLinear = -1, uRow = -1, uCell = -1, uVig = -1;
+    GLuint vigProg = 0;
 
     AHardwareBuffer* buf = nullptr;
     EGLImageKHR image = EGL_NO_IMAGE_KHR;
@@ -234,6 +253,8 @@ bool InitEgl(Xr& x) {
     x.stripProg = Link(kVS, kStripFS);
     x.uRow = glGetUniformLocation(x.stripProg, "uRow");
     x.uCell = glGetUniformLocation(x.stripProg, "uCell");
+    x.vigProg = Link(kVS, kVigFS);
+    x.uVig = glGetUniformLocation(x.vigProg, "uVig");
     glGenVertexArrays(1, &x.vao);
 
     glGenTextures(1, &x.stripTex);
@@ -349,6 +370,15 @@ bool InitActions(Xr& x) {
         if (!make(hn[h], XR_ACTION_TYPE_VIBRATION_OUTPUT, &x.haptic[h])) return false;
         b.push_back({x.haptic[h], P(x, hp[h])});
     }
+    // Q4: pose dos controles (grip = posicao, aim = orientacao, como o mod no PC)
+    const char* pn[2][2] = {{"grip_left", "aim_left"}, {"grip_right", "aim_right"}};
+    const char* pp[2][2] = {{"/user/hand/left/input/grip/pose", "/user/hand/left/input/aim/pose"},
+                            {"/user/hand/right/input/grip/pose", "/user/hand/right/input/aim/pose"}};
+    for (int h = 0; h < 2; h++)
+        for (int k = 0; k < 2; k++) {
+            if (!make(pn[h][k], XR_ACTION_TYPE_POSE_INPUT, &x.pose[h][k])) return false;
+            b.push_back({x.pose[h][k], P(x, pp[h][k])});
+        }
     XrInteractionProfileSuggestedBinding sb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
     sb.interactionProfile = P(x, "/interaction_profiles/oculus/touch_controller");
     sb.countSuggestedBindings = (uint32_t)b.size();
@@ -358,7 +388,14 @@ bool InitActions(Xr& x) {
     ai.countActionSets = 1;
     ai.actionSets = &x.aset;
     XR_CHECK(xrAttachSessionActionSets(x.session, &ai));
-    LOGI("acoes dos controles criadas");
+    for (int h = 0; h < 2; h++)
+        for (int k = 0; k < 2; k++) {
+            XrActionSpaceCreateInfo sc{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+            sc.action = x.pose[h][k];
+            sc.poseInActionSpace.orientation.w = 1.0f;
+            XR_CHECK(xrCreateActionSpace(x.session, &sc, &x.poseSpace[h][k]));
+        }
+    LOGI("acoes dos controles criadas (com pose das maos)");
     return true;
 }
 
@@ -607,6 +644,52 @@ void Blit(Xr& x, Sc& sc, float off, float scale) {
     xrReleaseSwapchainImage(sc.swapchain, &ri);
 }
 
+// Q4: cria a textura da vinheta uma vez (a ultima imagem liberada fica valendo para a camada)
+bool InitVignette(Xr& x) {
+    if (!MakeSwapchain(x, x.vig, kVigN, kVigN, "vinheta")) return false;
+    uint32_t idx = 0;
+    XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    if (XR_FAILED(xrAcquireSwapchainImage(x.vig.swapchain, &ai, &idx))) return false;
+    XrSwapchainImageWaitInfo wsi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wsi.timeout = XR_INFINITE_DURATION;
+    xrWaitSwapchainImage(x.vig.swapchain, &wsi);
+    glBindFramebuffer(GL_FRAMEBUFFER, x.vig.fbos[idx]);
+    glViewport(0, 0, kVigN, kVigN);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glUseProgram(x.vigProg);
+    glUniform3f(x.uVig, kVigClear, kVigEdge, (float)kVigN);
+    glBindVertexArray(x.vao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindVertexArray(0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    xrReleaseSwapchainImage(x.vig.swapchain, &ri);
+    LOGI("vinheta pronta");
+    return true;
+}
+
+// Q4: pose dos controles no instante do display (mesma amostra dos olhos). Chamar depois do xrSyncActions.
+void LocateHands(Xr& x, XrTime t, Q3State& st) {
+    const XrSpaceLocationFlags need = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+    for (int h = 0; h < 2; h++) {
+        bool ok = false;
+        if (x.actionsOk && (st.flags & 4u) && x.poseSpace[h][0] && x.poseSpace[h][1]) {
+            XrSpaceLocation g{XR_TYPE_SPACE_LOCATION}, a{XR_TYPE_SPACE_LOCATION};
+            ok = XR_SUCCEEDED(xrLocateSpace(x.poseSpace[h][0], x.local, t, &g)) && XR_SUCCEEDED(xrLocateSpace(x.poseSpace[h][1], x.local, t, &a)) &&
+                 (g.locationFlags & need) == need && (a.locationFlags & need) == need;
+            if (ok) {
+                st.hand[h][0] = g.pose.position.x; st.hand[h][1] = g.pose.position.y; st.hand[h][2] = g.pose.position.z;
+                st.hand[h][3] = a.pose.orientation.x; st.hand[h][4] = a.pose.orientation.y; st.hand[h][5] = a.pose.orientation.z; st.hand[h][6] = a.pose.orientation.w;
+                st.flags |= 8u << h;
+            }
+        }
+        static int logs = 0;
+        if ((int)ok != x.handLog[h]) { x.handLog[h] = ok; if (logs++ < 60) LOGI("pose do controle %s %s", h ? "direito" : "esquerdo", ok ? "VALIDA" : "invalida"); }
+    }
+}
+
 void Clear(Sc& sc, float r, float g, float b) {
     uint32_t idx = 0;
     XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
@@ -659,6 +742,7 @@ void Frame(Xr& x, uint32_t frameIndex) {
     st.sessionState = (uint32_t)x.state;
     st.flags = (headValid ? 1u : 0u) | (x.tex ? 2u : 0u);
     SyncControls(x, st);
+    LocateHands(x, fs.predictedDisplayTime, st);
     {
         std::lock_guard<std::mutex> lk(g_stateMutex);
         g_state = st;
@@ -667,8 +751,8 @@ void Frame(Xr& x, uint32_t frameIndex) {
     XrCompositionLayerProjectionView pv[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
                                                {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
     XrCompositionLayerProjection proj{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-    XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
-    const XrCompositionLayerBaseHeader* layers[1] = {nullptr};
+    XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD}, vig{XR_TYPE_COMPOSITION_LAYER_QUAD};
+    const XrCompositionLayerBaseHeader* layers[2] = {nullptr, nullptr};
     uint32_t layerCount = 0;
 
     if (fs.shouldRender && nv == 2 && (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT)) {
@@ -707,6 +791,26 @@ void Frame(Xr& x, uint32_t frameIndex) {
             proj.views = pv;
             layers[0] = (XrCompositionLayerBaseHeader*)&proj;
             layerCount = 1;
+            // Q4: vinheta presa a cabeca por cima do estereo; abre/fecha a 6/s como no PC
+            const double now = NowSec();
+            const float dt = x.vigT > 0 ? (float)std::fmin(0.1, now - x.vigT) : 0.0f, tgt = st3 ? x.frame.vignette : 0.0f, step = 6.0f * dt;
+            x.vigT = now;
+            x.vigCur += tgt > x.vigCur ? std::fmin(step, tgt - x.vigCur) : -std::fmin(step, x.vigCur - tgt);
+            if (st3 && x.vigCur > 0.02f && !x.vigFailed) {
+                if (!x.vigReady) { x.vigReady = InitVignette(x); x.vigFailed = !x.vigReady; if (x.vigFailed) LOGE("vinheta desligada (falha ao criar)"); }
+                if (x.vigReady) {
+                    const float sc = 1.0f + (1.0f - x.vigCur) * 2.2f;   // 1 = vinheta maxima; ~3 = anel fora do campo de visao
+                    vig.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                    vig.space = x.view;
+                    vig.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                    vig.subImage.swapchain = x.vig.swapchain;
+                    vig.subImage.imageRect = {{0, 0}, {kVigN, kVigN}};
+                    vig.pose.orientation = {0, 0, 0, 1};
+                    vig.pose.position = {0, 0, -1.0f};
+                    vig.size = {2 * kVigHalf * sc, 2 * kVigHalf * sc};
+                    layers[layerCount++] = (XrCompositionLayerBaseHeader*)&vig;
+                }
+            }
         }
     }
 
@@ -728,6 +832,10 @@ void Shutdown(Xr& x) {
     if (x.dpy != EGL_NO_DISPLAY && x.ctx != EGL_NO_CONTEXT) DropImage(x);
     for (Sc& sc : x.eyes) DestroySc(sc);
     DestroySc(x.panel);
+    DestroySc(x.vig);
+    for (auto& hs : x.poseSpace)
+        for (XrSpace s : hs)
+            if (s) xrDestroySpace(s);
     if (x.aset) xrDestroyActionSet(x.aset);
     if (x.view) xrDestroySpace(x.view);
     if (x.local) xrDestroySpace(x.local);
@@ -758,9 +866,9 @@ void XrThread() {
             if (now - last >= 1.0) {
                 Q3State p;
                 { std::lock_guard<std::mutex> lk(g_stateMutex); p = g_state; }
-                LOGI("fps %.1f | faixa lida %u/s, quadro %u modo %u | cabeca %.3f %.3f %.3f | flags %u botoes %x",
+                LOGI("fps %.1f | faixa lida %u/s, quadro %u modo %u | cabeca %.3f %.3f %.3f | flags %u botoes %x | mao E %.2f %.2f %.2f D %.2f %.2f %.2f | vinheta %.2f",
                      framesInSec / (now - last), x.decoded - decodedAt, x.frame.seq, x.frame.mode, p.head[0], p.head[1],
-                     p.head[2], p.flags, p.buttons);
+                     p.head[2], p.flags, p.buttons, p.hand[0][0], p.hand[0][1], p.hand[0][2], p.hand[1][0], p.hand[1][1], p.hand[1][2], x.vigCur);
                 decodedAt = x.decoded;
                 framesInSec = 0;
                 last = now;

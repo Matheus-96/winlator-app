@@ -11,8 +11,8 @@
 #include <stdint.h>
 
 #define Q3_PORT 47777
-#define Q3_STATE_MAGIC 0x53503351u /* "Q3PS" */
-#define Q3_FRAME_MAGIC 0x52463351u /* "Q3FR" */
+#define Q3_STATE_MAGIC 0x53503451u /* "Q4PS": Q4 trouxe a pose das maos */
+#define Q3_FRAME_MAGIC 0x52463451u /* "Q4FR": Q4 trouxe a vinheta */
 #define Q3_REQ_STATE 'S'
 #define Q3_MSG_FRAME 'F'
 #define Q3_MSG_HAPTIC 'H'
@@ -35,11 +35,12 @@ typedef struct Q3State {
     float eye[2][7];         // olhos (xrLocateViews) em LOCAL
     float fov[2][4];         // angleLeft, angleRight, angleUp, angleDown (rad)
     uint32_t sessionState;   // XrSessionState
-    uint32_t flags;          // bit0: cabeca valida; bit1: imagem da janela em uso; bit2: controles com foco
+    uint32_t flags;          // bit0: cabeca valida; bit1: imagem da janela em uso; bit2: controles com foco; bit3/bit4: pose da mao esquerda/direita valida
     float stick[4];          // lx ly rx ry (-1..1, y > 0 = frente)
     uint32_t buttons;        // bit i = botao i apertado
     uint32_t presses[Q3_BTN_COUNT];   // bordas de subida acumuladas
     float trigger[2], squeeze[2];      // [0] = esquerda
+    float hand[2][7];        // Q4: por mao, posicao do grip (xyz) + orientacao do aim (quat xyzw), em LOCAL no displayTime
 } Q3State;
 
 typedef struct Q3Frame {
@@ -50,6 +51,7 @@ typedef struct Q3Frame {
     float tanH, tanV;        // meia-abertura simetrica da projecao dos dois olhos
     float quad[7];           // painel: pose em LOCAL
     float quadSize[2];       // painel: largura, altura (m)
+    float vignette;          // Q4: alvo da vinheta de conforto (0 = sem, 1 = maxima); o app suaviza
 } Q3Frame;
 
 typedef struct Q3Haptic {
@@ -60,7 +62,7 @@ typedef struct Q3Haptic {
 #pragma pack(pop)
 
 #ifdef __cplusplus
-static_assert(sizeof(Q3State) == 140 + 16 + 4 + 4 * Q3_BTN_COUNT + 16, "Q3State");
-static_assert(sizeof(Q3Frame) == 12 + 56 + 8 + 28 + 8, "Q3Frame");
+static_assert(sizeof(Q3State) == 140 + 16 + 4 + 4 * Q3_BTN_COUNT + 16 + 56, "Q3State");
+static_assert(sizeof(Q3Frame) == 12 + 56 + 8 + 28 + 8 + 4, "Q3Frame");
 static_assert(sizeof(Q3Haptic) == 12, "Q3Haptic");
 #endif
